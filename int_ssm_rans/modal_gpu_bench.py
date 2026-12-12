@@ -2,26 +2,28 @@
 """
 Modal Cloud GPU Runner for int_ssm_rans (Bounded CUDA Port Verification & Profiling).
 
-What this runs on a cloud GPU (default T4; override with GPU="A10G" / "L4" / "A100"):
+What this runs on a cloud GPU (default T4; override with BOA_MODAL_GPU="A10G" / "L4" / "A100"):
   1. Compiles BOTH:
      - CPU golden reference (g++ -O3 int_hydra_codec.cpp -> int_hydra_cli)
      - CUDA GPU port       (nvcc -O3 int_hydra_gpu.cu    -> int_hydra_gpu)
-  2. Trains GatedHydraBOA on clean 80/10/10 record-aligned split of CMS_DATA_float32.bin
-     and exports frozen W8A8_bulk + W8A16_mixed IHM1 (.ihm) integer models.
-  3. Cross-hardware bit-exactness proofs:
-     - Assert CPU-encoded .ihb == GPU-encoded .ihb BIT-FOR-BIT!
-     - Assert CPU-encode -> GPU-decode == original bytes!
-     - Assert GPU-encode -> CPU-decode == original bytes!
-  4. Stage-by-stage GPU timing & throughput breakdown (with warmup + 3 timed reps)
-     on the held-out 10% split (~5 MB) AND full 50 MB CMS dataset.
+  2. Trains one GatedHydraBOA on clean 80/10/10 record-aligned split of CMS_DATA_float32.bin
+     and exports BOTH `W8A16_mixed` and `W8A8_bulk` IHM1 (.ihm) models from the same checkpoint.
+  3. Cross-hardware bit-exactness checks (explicit RuntimeErrors, never stripped by -O):
+     - On BOTH `W8A16_mixed` and `W8A8_bulk` (held-out 10% ~5 MB):
+       * CPU-encoded .ihb == GPU-encoded .ihb BIT-FOR-BIT
+       * CPU-encode -> GPU-decode == original bytes
+       * GPU-encode -> CPU-decode == original bytes
+  4. Bounded-VRAM (`--max-batch-blocks 512`) stage-by-stage GPU timing & wall-clock CLI benchmark
+     on BOTH the held-out 10% (~5 MB) AND full 50 MB CMS dataset.
 
-Usage (next month when ready to test on GPU):
+Usage:
   uv run modal run int_ssm_rans/modal_gpu_bench.py
 """
 
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import modal
@@ -33,12 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 image = (
     modal.Image.from_registry("nvidia/cuda:12.1.1-devel-ubuntu22.04", add_python="3.11")
     .apt_install("g++", "build-essential")
-    .pip_install(
-        "torch==2.4.1",
-        "numpy",
-        "mambapy",
-        "packaging",
-    )
+    .pip_install("torch==2.4.1", "numpy", "mambapy", "packaging")
     .add_local_dir(
         str(REPO_ROOT),
         remote_path="/app",
@@ -51,15 +48,22 @@ image = (
 def run_gpu_parity_and_bench(
     epochs: int = 10,
     block_bytes: int = 3840,
+    max_batch_blocks: int = 512,
     gate_thresh: float = 10.0,
-    mode: str = "W8A8_bulk",
 ):
     os.chdir("/app")
     pkg = Path("/app/int_ssm_rans")
+    sys.path.insert(0, "/app")
+    sys.path.insert(0, str(pkg))
+
+    import numpy as np
+    import torch
+    from gated_hydra import to_msb_bytes, train_gated_hydra
+    from int_hydra_core import calibrate_act_rshifts, export_int_model, quantize_hydra_from_torch
+
     work = Path("/tmp/int_ssm_rans_gpu")
     work.mkdir(parents=True, exist_ok=True)
 
-    # Detect GPU compute capability for nvcc -arch
     cc_out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
         text=True,
@@ -83,95 +87,127 @@ def run_gpu_parity_and_bench(
     )
     print(f"[BUILD] Compiled CPU golden + CUDA GPU ({arch}) cleanly!")
 
-    # 2. Train GatedHydraBOA on clean 80/10/10 split of CMS_DATA_float32.bin & export .ihm
+    # 2. Train GatedHydraBOA once on 80/10/10 split and export BOTH W8A16_mixed and W8A8_bulk
     data_path = Path("/app/experiments/cms_experiment/CMS_DATA_float32.bin")
-    ihm_path = work / f"cms_gated_{mode}.ihm"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = f"/app:{pkg}"
-    subprocess.run(
-        [
-            "python3", str(pkg / "gated_hydra.py"),
-            "--data", str(data_path),
-            "--out-ihm", str(ihm_path),
-            "--mode", mode,
-            "--epochs", str(epochs),
-            "--block-bytes", str(block_bytes),
-            "--gate-thresh", str(gate_thresh),
-            "--device", "cuda",
-        ],
-        env=env,
-        check=True,
-    )
-
-    # 3. Slice held-out last 10% (~5 MB, exact multiple of block_bytes) for cross-hardware parity + bench
-    import numpy as np
     raw = np.fromfile(data_path, dtype=np.uint8)
     n_blk = len(raw) // block_bytes
-    test_start = int(n_blk * 0.9) * block_bytes
+    n_tr = int(n_blk * 0.8)
+    n_va = int(n_blk * 0.1)
+    tr_msb = to_msb_bytes(raw[: n_tr * block_bytes])
+    va_msb = to_msb_bytes(raw[n_tr * block_bytes : (n_tr + n_va) * block_bytes])
+
+    model = train_gated_hydra(
+        tr_msb, va_msb, d_model=64, block_bytes=block_bytes,
+        epochs=epochs, batch_size=16, seed=42, device="cuda",
+    )
+    model_cpu = model.to("cpu").eval()
+    x_cal = torch.from_numpy(tr_msb[: 8 * block_bytes].reshape(8, block_bytes).astype(np.int64))
+    shifts = calibrate_act_rshifts(model_cpu, x_cal)
+
+    ihm_paths = {}
+    for mode in ["W8A16_mixed", "W8A8_bulk"]:
+        im = quantize_hydra_from_torch(
+            model_cpu, mode=mode, msb_first=True,
+            ent_gate_thresh_bits=gate_thresh, calib_act_rshift=shifts,
+        )
+        p = work / f"cms_gated_{mode}.ihm"
+        export_int_model(im, p)
+        ihm_paths[mode] = p
+        print(f"[EXPORT] {mode} -> {p} ({p.stat().st_size:,} B)")
+
+    # 3. Held-out 10% slice (~5 MB)
+    test_start = (n_tr + n_va) * block_bytes
     test_bytes = raw[test_start : n_blk * block_bytes].tobytes()
     test_in = work / "cms_heldout_10pct.bin"
     test_in.write_bytes(test_bytes)
-    print(f"[DATA] Held-out 10% test slice: {len(test_bytes):,} bytes ({len(test_bytes)//block_bytes} blocks)")
+    print(f"[DATA] Held-out 10% slice: {len(test_bytes):,} bytes ({len(test_bytes)//block_bytes} blocks)")
 
-    cpu_ihb = work / "cpu.ihb"
-    gpu_ihb = work / "gpu.ihb"
-    gpu_dec_from_cpu = work / "gpu_dec_from_cpu.bin"
-    cpu_dec_from_gpu = work / "cpu_dec_from_gpu.bin"
+    mode_results = {}
+    for mode, ihm_path in ihm_paths.items():
+        cpu_ihb = work / f"cpu_{mode}.ihb"
+        gpu_ihb = work / f"gpu_{mode}.ihb"
+        gpu_dec_from_cpu = work / f"gpu_dec_from_cpu_{mode}.bin"
+        cpu_dec_from_gpu = work / f"cpu_dec_from_gpu_{mode}.bin"
 
-    # Cross-hardware bit-exactness checks!
-    r_cpu_enc = subprocess.run(
-        [str(cpu_bin), "encode-prefill", str(ihm_path), str(test_in), str(cpu_ihb),
-         "--block-bytes", str(block_bytes), "--threads", "8"],
-        capture_output=True, text=True, check=True,
-    )
-    r_gpu_enc = subprocess.run(
-        [str(gpu_bin), "encode", str(ihm_path), str(test_in), str(gpu_ihb),
-         "--block-bytes", str(block_bytes), "--profile"],
-        capture_output=True, text=True, check=True,
-    )
-    assert cpu_ihb.read_bytes() == gpu_ihb.read_bytes(), "BIT-EXACTNESS FAILURE: CPU .ihb != GPU .ihb!"
-    print("[PASS] CPU-encoded .ihb == GPU-encoded .ihb BIT-FOR-BIT!")
-
-    # CPU-encode -> GPU-decode
-    r_gpu_dec = subprocess.run(
-        [str(gpu_bin), "decode", str(ihm_path), str(cpu_ihb), str(gpu_dec_from_cpu), "--profile"],
-        capture_output=True, text=True, check=True,
-    )
-    assert gpu_dec_from_cpu.read_bytes() == test_bytes, "CPU->GPU roundtrip mismatch!"
-    print("[PASS] CPU-encode -> GPU-decode 100% byte-exact!")
-
-    # GPU-encode -> CPU-decode
-    subprocess.run(
-        [str(cpu_bin), "decode", str(ihm_path), str(gpu_ihb), str(cpu_dec_from_gpu), "--threads", "8"],
-        capture_output=True, text=True, check=True,
-    )
-    assert cpu_dec_from_gpu.read_bytes() == test_bytes, "GPU->CPU roundtrip mismatch!"
-    print("[PASS] GPU-encode -> CPU-decode 100% byte-exact!")
-
-    # Warm GPU timings (3 reps) on held-out 10%
-    enc_runs, dec_runs = [], []
-    for _ in range(3):
-        re = subprocess.run(
+        r_cpu_enc = subprocess.run(
+            [str(cpu_bin), "encode-prefill", str(ihm_path), str(test_in), str(cpu_ihb),
+             "--block-bytes", str(block_bytes), "--threads", "8"],
+            capture_output=True, text=True, check=True,
+        )
+        r_gpu_enc = subprocess.run(
             [str(gpu_bin), "encode", str(ihm_path), str(test_in), str(gpu_ihb),
-             "--block-bytes", str(block_bytes), "--profile"],
+             "--block-bytes", str(block_bytes), "--max-batch-blocks", str(max_batch_blocks), "--profile"],
             capture_output=True, text=True, check=True,
         )
-        rd = subprocess.run(
-            [str(gpu_bin), "decode", str(ihm_path), str(gpu_ihb), str(gpu_dec_from_cpu), "--profile"],
+        if cpu_ihb.read_bytes() != gpu_ihb.read_bytes():
+            raise RuntimeError(f"BIT-EXACTNESS FAILURE ({mode}): CPU .ihb != GPU .ihb!")
+
+        r_gpu_dec = subprocess.run(
+            [str(gpu_bin), "decode", str(ihm_path), str(cpu_ihb), str(gpu_dec_from_cpu), "--profile"],
             capture_output=True, text=True, check=True,
         )
-        enc_runs.append({"metrics": json.loads(re.stdout.strip()), "profile": json.loads(re.stderr.strip())})
-        dec_runs.append({"metrics": json.loads(rd.stdout.strip()), "profile": json.loads(rd.stderr.strip())})
+        if gpu_dec_from_cpu.read_bytes() != test_bytes:
+            raise RuntimeError(f"CPU->GPU roundtrip mismatch ({mode})!")
+
+        subprocess.run(
+            [str(cpu_bin), "decode", str(ihm_path), str(gpu_ihb), str(cpu_dec_from_gpu), "--threads", "8"],
+            capture_output=True, text=True, check=True,
+        )
+        if cpu_dec_from_gpu.read_bytes() != test_bytes:
+            raise RuntimeError(f"GPU->CPU roundtrip mismatch ({mode})!")
+        print(f"[PASS] {mode}: CPU .ihb == GPU .ihb bit-for-bit, CPU->GPU & GPU->CPU exact!")
+
+        # 3 fresh-CLI repetitions reporting BOTH CUDA stage timings and full process wall_ms
+        enc_runs, dec_runs = [], []
+        for _ in range(3):
+            re = subprocess.run(
+                [str(gpu_bin), "encode", str(ihm_path), str(test_in), str(gpu_ihb),
+                 "--block-bytes", str(block_bytes), "--max-batch-blocks", str(max_batch_blocks), "--profile"],
+                capture_output=True, text=True, check=True,
+            )
+            rd = subprocess.run(
+                [str(gpu_bin), "decode", str(ihm_path), str(gpu_ihb), str(gpu_dec_from_cpu), "--profile"],
+                capture_output=True, text=True, check=True,
+            )
+            enc_runs.append({"metrics": json.loads(re.stdout.strip()), "profile": json.loads(re.stderr.strip())})
+            dec_runs.append({"metrics": json.loads(rd.stdout.strip()), "profile": json.loads(rd.stderr.strip())})
+
+        mode_results[mode] = {
+            "cpu_gpu_ihb_bit_identical": True,
+            "cpu_to_gpu_exact": True,
+            "gpu_to_cpu_exact": True,
+            "cpu_encode_metrics": json.loads(r_cpu_enc.stdout.strip()),
+            "gpu_encode_runs_5MB": enc_runs,
+            "gpu_decode_runs_5MB": dec_runs,
+        }
+
+    # 4. Full 50 MB CMS wave-batched GPU encode + decode roundtrip (verifying bounded VRAM on T4!)
+    full_ihb = work / "gpu_full50mb_W8A8_bulk.ihb"
+    full_dec = work / "gpu_full50mb_W8A8_bulk.dec"
+    re_full = subprocess.run(
+        [str(gpu_bin), "encode", str(ihm_paths["W8A8_bulk"]), str(data_path), str(full_ihb),
+         "--block-bytes", str(block_bytes), "--max-batch-blocks", str(max_batch_blocks), "--profile"],
+        capture_output=True, text=True, check=True,
+    )
+    rd_full = subprocess.run(
+        [str(gpu_bin), "decode", str(ihm_paths["W8A8_bulk"]), str(full_ihb), str(full_dec), "--profile"],
+        capture_output=True, text=True, check=True,
+    )
+    if full_dec.read_bytes() != data_path.read_bytes():
+        raise RuntimeError("Full 50 MB GPU roundtrip mismatch!")
+    print("[PASS] Full 50 MB CMS wave-batched GPU encode + decode 100% byte-exact!")
 
     summary = {
         "gpu": cc_out,
-        "mode": mode,
-        "cpu_gpu_ihb_bit_identical": True,
-        "cpu_to_gpu_exact": True,
-        "gpu_to_cpu_exact": True,
-        "cpu_encode_metrics": json.loads(r_cpu_enc.stdout.strip()),
-        "gpu_encode_runs": enc_runs,
-        "gpu_decode_runs": dec_runs,
+        "block_bytes": block_bytes,
+        "max_batch_blocks": max_batch_blocks,
+        "heldout_10pct_modes": mode_results,
+        "full_50MB_W8A8_bulk_diagnostic": {
+            "note": "Full 50 MB throughput/VRAM test (includes 80% training split; use heldout_10pct_modes for generalization ratio)",
+            "encode": {"metrics": json.loads(re_full.stdout.strip()), "profile": json.loads(re_full.stderr.strip())},
+            "decode": {"metrics": json.loads(rd_full.stdout.strip()), "profile": json.loads(rd_full.stderr.strip())},
+            "roundtrip_exact": True,
+        },
     }
     print(json.dumps(summary, indent=2))
     return summary

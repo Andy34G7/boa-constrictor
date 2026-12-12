@@ -15,6 +15,7 @@
 
 #include "int_hydra_common.hpp"
 
+#include <chrono>
 #include <cuda_runtime.h>
 #include <iostream>
 
@@ -461,8 +462,8 @@ __global__ void ker_extract_delta(
     delta_out[idx] = deltaBC[static_cast<size_t>(r) * stride + c];
 }
 
-// 5. Sequential-in-t, Massively-Parallel-in-(block, ed) Fixed-Point SSM Recurrence!
-//    1 thread per (block, ed): keeps h[N] completely in registers -> zero global state traffic!
+// 5. Sequential-in-t, Massively-Parallel-in-(block, ed) Fixed-Point SSM Recurrence
+//    1 thread per (block, ed) keeping per-channel h[N] in thread-local state.
 __global__ void ker_ssm_scan_blocks(
     IntHydraModelDev m,
     const int16_t* xs_seq,
@@ -746,13 +747,13 @@ __global__ void ker_routed_encode_warp(
 
 __global__ void ker_routed_decode_warp(
     IntHydraModelDev m,
-    const uint32_t* blk_word_offs,
+    const uint64_t* blk_word_offs,
     const uint32_t* blk_nwords,
     const uint32_t* d_rans_in,
-    const uint32_t* d_rans_offs,
+    const uint64_t* d_rans_offs,
     const uint32_t* d_rans_lens,
     const uint8_t* d_raw_in,
-    const uint32_t* d_raw_offs,
+    const uint64_t* d_raw_offs,
     const uint32_t* d_raw_lens,
     uint32_t n_blocks,
     int16_t* d_conv_state, // [n_blocks * ED * (d_conv - 1)]
@@ -1080,7 +1081,7 @@ static void launch_qlinear(QLinearDev ql, const int16_t* d_X, int16_t* d_Out, ui
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        std::cerr << "Usage: int_hydra_gpu <encode|decode> <model.ihm> <in> <out> [--block-bytes N] [--profile]\n";
+        std::cerr << "Usage: int_hydra_gpu <encode|decode> <model.ihm> <in> <out> [--block-bytes N] [--max-batch-blocks B] [--profile]\n";
         return 2;
     }
     std::string mode = argv[1];
@@ -1088,15 +1089,18 @@ int main(int argc, char** argv) {
     std::string in_path = argv[3];
     std::string out_path = argv[4];
     uint32_t block_bytes = 3840;
+    uint32_t max_batch_blocks = 512; // ~1.97 MB/wave -> ~1.6 GiB VRAM peak on T4 even for 50 MB+ files
     bool profile = false;
 
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--block-bytes" && i + 1 < argc) block_bytes = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--max-batch-blocks" && i + 1 < argc) max_batch_blocks = std::max<uint32_t>(1U, static_cast<uint32_t>(std::stoul(argv[++i])));
         else if (a == "--profile") profile = true;
     }
 
     try {
+        auto wall_t0 = std::chrono::steady_clock::now();
         IntHydraModelHost m = load_ihm1_model(model_path);
         DeviceModelOwner dmod(m);
 
@@ -1117,22 +1121,14 @@ int main(int argc, char** argv) {
 
         if (mode == "encode") {
             if (block_bytes == 0 || (block_bytes % m.K) != 0) throw std::runtime_error("Invalid block_bytes");
+            uint32_t max_words_per_block = block_bytes / m.K;
+            if (max_words_per_block > 65535U) {
+                throw std::runtime_error("block_bytes / K exceeds CUDA grid.y limit (65535)");
+            }
             uint64_t orig_len = in_sz;
             uint32_t tail_len = static_cast<uint32_t>(orig_len % m.K);
             size_t body_len = orig_len - tail_len;
             uint32_t n_blocks = static_cast<uint32_t>((body_len + block_bytes - 1) / block_bytes);
-
-            std::vector<uint32_t> blk_word_offs(n_blocks), blk_nwords(n_blocks);
-            uint32_t total_words = 0, max_nw = 0;
-            for (uint32_t b = 0; b < n_blocks; ++b) {
-                size_t off = static_cast<size_t>(b) * block_bytes;
-                size_t blen = std::min<size_t>(block_bytes, body_len - off);
-                uint32_t nw = static_cast<uint32_t>(blen / m.K);
-                blk_word_offs[b] = total_words;
-                blk_nwords[b] = nw;
-                total_words += nw;
-                if (nw > max_nw) max_nw = nw;
-            }
 
             std::vector<uint8_t> out_buf;
             const uint8_t magic_ihb[4] = {'I', 'H', 'B', '1'};
@@ -1145,13 +1141,15 @@ int main(int argc, char** argv) {
             if (tail_len > 0) out_buf.insert(out_buf.end(), in_buf.data() + body_len, in_buf.data() + orig_len);
 
             BlockStats tot{};
-            float h2d_ms = 0, gemm_ms = 0, ssm_ms = 0, routed_ms = 0, d2h_ms = 0;
+            double h2d_ms = 0, gemm_ms = 0, ssm_ms = 0, routed_ms = 0, d2h_ms = 0;
 
             if (n_blocks > 0) {
                 const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank;
-                const uint32_t max_ev = max_nw * 6;
-                const uint32_t max_rw = max_nw * 4 + 16;
-                const uint32_t max_rb = max_nw * 2 + 4;
+                const uint32_t cap_blocks = std::min<uint32_t>(n_blocks, max_batch_blocks);
+                const uint32_t cap_words = cap_blocks * max_words_per_block;
+                const uint32_t max_ev = max_words_per_block * 6;
+                const uint32_t max_rw = max_words_per_block * 4 + 16;
+                const uint32_t max_rb = max_words_per_block * 2 + 4;
 
                 uint8_t *d_raw_in = nullptr, *d_words_m = nullptr, *d_raw_out = nullptr;
                 uint32_t *d_offs = nullptr, *d_nws = nullptr, *d_rans_out = nullptr, *d_rans_lens = nullptr, *d_raw_lens = nullptr;
@@ -1161,104 +1159,122 @@ int main(int argc, char** argv) {
                 RansEvent* d_evs = nullptr;
                 BlockStats* d_st = nullptr;
 
-                CUDA_CHECK(cudaMalloc(&d_raw_in, body_len));
-                CUDA_CHECK(cudaMalloc(&d_words_m, static_cast<size_t>(total_words) * 4));
-                CUDA_CHECK(cudaMalloc(&d_offs, n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_nws, n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_chunk_in, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_x_seq, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ln1, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_xz, static_cast<size_t>(total_words) * 2 * ED * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_xs, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_zs, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_dbc, static_cast<size_t>(total_words) * (R + 2 * N) * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_delta, static_cast<size_t>(total_words) * R * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_dt, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_gated, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_mout, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ln2, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ffh, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ffout, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_evs, static_cast<size_t>(n_blocks) * max_ev * sizeof(RansEvent)));
-                CUDA_CHECK(cudaMalloc(&d_rans_out, static_cast<size_t>(n_blocks) * max_rw * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_rans_lens, n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_raw_out, static_cast<size_t>(n_blocks) * max_rb));
-                CUDA_CHECK(cudaMalloc(&d_raw_lens, n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_st, n_blocks * sizeof(BlockStats)));
+                // Allocate bounded wave workspace ONCE and reuse across all waves
+                CUDA_CHECK(cudaMalloc(&d_raw_in, static_cast<size_t>(cap_words) * 4));
+                CUDA_CHECK(cudaMalloc(&d_words_m, static_cast<size_t>(cap_words) * 4));
+                CUDA_CHECK(cudaMalloc(&d_offs, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_nws, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_chunk_in, static_cast<size_t>(cap_words) * 4 * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_x_seq, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ln1, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_xz, static_cast<size_t>(cap_words) * 2 * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_xs, static_cast<size_t>(cap_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_zs, static_cast<size_t>(cap_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_dbc, static_cast<size_t>(cap_words) * (R + 2 * N) * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_delta, static_cast<size_t>(cap_words) * R * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_dt, static_cast<size_t>(cap_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_gated, static_cast<size_t>(cap_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_mout, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ln2, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ffh, static_cast<size_t>(cap_words) * 4 * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ffout, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_evs, static_cast<size_t>(cap_blocks) * max_ev * sizeof(RansEvent)));
+                CUDA_CHECK(cudaMalloc(&d_rans_out, static_cast<size_t>(cap_blocks) * max_rw * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rans_lens, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_raw_out, static_cast<size_t>(cap_blocks) * max_rb));
+                CUDA_CHECK(cudaMalloc(&d_raw_lens, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_st, cap_blocks * sizeof(BlockStats)));
 
-                CUDA_CHECK(cudaMemset(d_chunk_in, 0, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
+                // Preallocate host scratch buffers BEFORE CUDA event recording
+                std::vector<uint32_t> blk_word_offs(cap_blocks), blk_nwords(cap_blocks);
+                std::vector<uint32_t> h_rans_lens(cap_blocks), h_raw_lens(cap_blocks);
+                std::vector<uint32_t> h_rans_out(static_cast<size_t>(cap_blocks) * max_rw);
+                std::vector<uint8_t> h_raw_out(static_cast<size_t>(cap_blocks) * max_rb);
+                std::vector<BlockStats> h_st(cap_blocks);
 
-                CUDA_CHECK(cudaEventRecord(ev0));
-                CUDA_CHECK(cudaMemcpy(d_raw_in, in_buf.data(), body_len, cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_offs, blk_word_offs.data(), n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_nws, blk_nwords.data(), n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaEventRecord(ev1));
+                for (uint32_t b0 = 0; b0 < n_blocks; b0 += cap_blocks) {
+                    uint32_t nb = std::min<uint32_t>(cap_blocks, n_blocks - b0);
+                    uint32_t wave_words = 0, wave_max_nw = 0;
+                    size_t wave_off_bytes = static_cast<size_t>(b0) * block_bytes;
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        size_t off = static_cast<size_t>(b0 + bi) * block_bytes;
+                        size_t blen = std::min<size_t>(block_bytes, body_len - off);
+                        uint32_t nw = static_cast<uint32_t>(blen / m.K);
+                        blk_word_offs[bi] = wave_words;
+                        blk_nwords[bi] = nw;
+                        wave_words += nw;
+                        if (nw > wave_max_nw) wave_max_nw = nw;
+                    }
+                    size_t wave_bytes = static_cast<size_t>(wave_words) * 4;
 
-                // Stage 1: Bulk parallel projections & conv1d before SSM
-                ker_prepare_words_and_embeds<<<dim3(n_blocks, (max_nw + 127) / 128), 128>>>(
-                    dmod.d, d_raw_in, d_offs, d_nws, n_blocks, d_words_m, d_chunk_in
-                );
-                launch_qlinear(dmod.d.chunk_proj, d_chunk_in, d_x_seq, total_words);
-                ker_insert_bos<<<n_blocks, D>>>(dmod.d.bos_embed_q10, d_offs, n_blocks, D, d_x_seq);
-                ker_layernorm_batch<<<(total_words + 127) / 128, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, total_words, D);
-                launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, total_words);
-                ker_conv1d_silu_prefill<<<dim3(n_blocks, max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, n_blocks, d_xs, d_zs);
-                launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, total_words);
-                ker_extract_delta<<<(total_words * R + 255) / 256, 256>>>(d_dbc, d_delta, total_words, R, R + 2 * N);
-                launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, total_words);
-                CUDA_CHECK(cudaEventRecord(ev2));
+                    CUDA_CHECK(cudaMemset(d_chunk_in, 0, static_cast<size_t>(wave_words) * 4 * D * sizeof(int16_t)));
 
-                // Stage 2: Sequential-in-t fixed-point SSM scan (parallel across n_blocks x ED)
-                ker_ssm_scan_blocks<<<n_blocks, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, n_blocks, d_gated);
-                CUDA_CHECK(cudaEventRecord(ev3));
+                    CUDA_CHECK(cudaEventRecord(ev0));
+                    CUDA_CHECK(cudaMemcpy(d_raw_in, in_buf.data() + wave_off_bytes, wave_bytes, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_offs, blk_word_offs.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_nws, blk_nwords.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaEventRecord(ev1));
 
-                // Stage 3: Post-SSM bulk GEMMs + Routed warp-parallel heads/CDF/rANS
-                launch_qlinear(dmod.d.out_proj, d_gated, d_mout, total_words);
-                ker_layernorm_batch<<<(total_words + 127) / 128, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, total_words, D);
-                launch_qlinear(dmod.d.ff1, d_ln2, d_ffh, total_words);
-                size_t ffh_n = static_cast<size_t>(total_words) * 4 * D;
-                ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
-                launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, total_words);
-                ker_residual_bnorm<<<(total_words + 127) / 128, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, total_words, D);
+                    ker_prepare_words_and_embeds<<<dim3(nb, (wave_max_nw + 127) / 128), 128>>>(
+                        dmod.d, d_raw_in, d_offs, d_nws, nb, d_words_m, d_chunk_in
+                    );
+                    launch_qlinear(dmod.d.chunk_proj, d_chunk_in, d_x_seq, wave_words);
+                    ker_insert_bos<<<nb, D>>>(dmod.d.bos_embed_q10, d_offs, nb, D, d_x_seq);
+                    ker_layernorm_batch<<<(wave_words + 127) / 128, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, wave_words, D);
+                    launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, wave_words);
+                    ker_conv1d_silu_prefill<<<dim3(nb, wave_max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, nb, d_xs, d_zs);
+                    launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, wave_words);
+                    ker_extract_delta<<<(wave_words * R + 255) / 256, 256>>>(d_dbc, d_delta, wave_words, R, R + 2 * N);
+                    launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, wave_words);
+                    CUDA_CHECK(cudaEventRecord(ev2));
 
-                ker_routed_encode_warp<<<n_blocks, 32>>>(
-                    dmod.d, d_H, d_words_m, d_offs, d_nws, n_blocks,
-                    max_ev, max_rw, max_rb, d_evs, d_rans_out, d_rans_lens, d_raw_out, d_raw_lens, d_st
-                );
-                CUDA_CHECK(cudaGetLastError());
-                CUDA_CHECK(cudaEventRecord(ev4));
+                    ker_ssm_scan_blocks<<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
+                    CUDA_CHECK(cudaEventRecord(ev3));
 
-                std::vector<uint32_t> h_rans_lens(n_blocks), h_raw_lens(n_blocks);
-                std::vector<uint32_t> h_rans_out(static_cast<size_t>(n_blocks) * max_rw);
-                std::vector<uint8_t> h_raw_out(static_cast<size_t>(n_blocks) * max_rb);
-                std::vector<BlockStats> h_st(n_blocks);
+                    launch_qlinear(dmod.d.out_proj, d_gated, d_mout, wave_words);
+                    ker_layernorm_batch<<<(wave_words + 127) / 128, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, wave_words, D);
+                    launch_qlinear(dmod.d.ff1, d_ln2, d_ffh, wave_words);
+                    size_t ffh_n = static_cast<size_t>(wave_words) * 4 * D;
+                    ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
+                    launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, wave_words);
+                    ker_residual_bnorm<<<(wave_words + 127) / 128, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
 
-                CUDA_CHECK(cudaMemcpy(h_rans_lens.data(), d_rans_lens, n_blocks * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_raw_lens.data(), d_raw_lens, n_blocks * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_rans_out.data(), d_rans_out, h_rans_out.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_raw_out.data(), d_raw_out, h_raw_out.size(), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, n_blocks * sizeof(BlockStats), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaEventRecord(ev5));
-                CUDA_CHECK(cudaEventSynchronize(ev5));
+                    ker_routed_encode_warp<<<nb, 32>>>(
+                        dmod.d, d_H, d_words_m, d_offs, d_nws, nb,
+                        max_ev, max_rw, max_rb, d_evs, d_rans_out, d_rans_lens, d_raw_out, d_raw_lens, d_st
+                    );
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(ev4));
 
-                CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
-                CUDA_CHECK(cudaEventElapsedTime(&gemm_ms, ev1, ev2));
-                CUDA_CHECK(cudaEventElapsedTime(&ssm_ms, ev2, ev3));
-                CUDA_CHECK(cudaEventElapsedTime(&routed_ms, ev3, ev4));
-                CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev4, ev5));
+                    CUDA_CHECK(cudaMemcpy(h_rans_lens.data(), d_rans_lens, nb * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_raw_lens.data(), d_raw_lens, nb * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_rans_out.data(), d_rans_out, static_cast<size_t>(nb) * max_rw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_raw_out.data(), d_raw_out, static_cast<size_t>(nb) * max_rb, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, nb * sizeof(BlockStats), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaEventRecord(ev5));
+                    CUDA_CHECK(cudaEventSynchronize(ev5));
 
-                for (uint32_t b = 0; b < n_blocks; ++b) {
-                    uint32_t nrw = h_rans_lens[b];
-                    uint32_t nrb = h_raw_lens[b];
-                    append_le32(out_buf, blk_nwords[b]);
-                    append_le32(out_buf, nrw);
-                    append_le32(out_buf, nrb);
-                    const uint32_t* rw = h_rans_out.data() + static_cast<size_t>(b) * max_rw;
-                    for (uint32_t i = 0; i < nrw; ++i) append_le32(out_buf, rw[i]);
-                    const uint8_t* rb = h_raw_out.data() + static_cast<size_t>(b) * max_rb;
-                    if (nrb > 0) out_buf.insert(out_buf.end(), rb, rb + nrb);
-                    tot.add(h_st[b]);
+                    float t_h2d = 0, t_gemm = 0, t_ssm = 0, t_rout = 0, t_d2h = 0;
+                    CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_gemm, ev1, ev2));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_ssm, ev2, ev3));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_rout, ev3, ev4));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev4, ev5));
+                    h2d_ms += t_h2d; gemm_ms += t_gemm; ssm_ms += t_ssm; routed_ms += t_rout; d2h_ms += t_d2h;
+
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        uint32_t nrw = h_rans_lens[bi];
+                        uint32_t nrb = h_raw_lens[bi];
+                        append_le32(out_buf, blk_nwords[bi]);
+                        append_le32(out_buf, nrw);
+                        append_le32(out_buf, nrb);
+                        const uint32_t* rw = h_rans_out.data() + static_cast<size_t>(bi) * max_rw;
+                        for (uint32_t i = 0; i < nrw; ++i) append_le32(out_buf, rw[i]);
+                        const uint8_t* rb = h_raw_out.data() + static_cast<size_t>(bi) * max_rb;
+                        if (nrb > 0) out_buf.insert(out_buf.end(), rb, rb + nrb);
+                        tot.add(h_st[bi]);
+                    }
                 }
 
                 cudaFree(d_raw_in); cudaFree(d_words_m); cudaFree(d_offs); cudaFree(d_nws);
@@ -1273,13 +1289,14 @@ int main(int argc, char** argv) {
             if (!fout) throw std::runtime_error("Failed to open output: " + out_path);
             fout.write(reinterpret_cast<const char*>(out_buf.data()), out_buf.size());
 
-            double total_ms = static_cast<double>(h2d_ms + gemm_ms + ssm_ms + routed_ms + d2h_ms);
-            print_json_metrics("gpu-encode", orig_len, out_buf.size(), m.model_file_bytes, total_ms, block_bytes, 1, tot);
+            double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+            double gpu_ms = h2d_ms + gemm_ms + ssm_ms + routed_ms + d2h_ms;
+            print_json_metrics("gpu-encode", orig_len, out_buf.size(), m.model_file_bytes, gpu_ms, block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
-                    "{\"profile\":\"gpu-encode\",\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,\"ssm_scan_ms\":%.3f,"
-                    "\"post_ssm_and_routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,\"total_ms\":%.3f}\n",
-                    h2d_ms, gemm_ms, ssm_ms, routed_ms, d2h_ms, total_ms);
+                    "{\"profile\":\"gpu-encode\",\"max_batch_blocks\":%u,\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,"
+                    "\"ssm_scan_ms\":%.3f,\"post_ssm_and_routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                    max_batch_blocks, h2d_ms, gemm_ms, ssm_ms, routed_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else if (mode == "decode") {
@@ -1288,43 +1305,44 @@ int main(int argc, char** argv) {
             if (h.tail_len > 0) std::memcpy(out_buf.data() + (h.orig_len - h.tail_len), h.tail.data(), h.tail_len);
 
             BlockStats tot{};
-            float h2d_ms = 0, dec_ms = 0, d2h_ms = 0;
+            double h2d_ms = 0, dec_ms = 0, d2h_ms = 0;
 
             if (h.n_blocks > 0) {
-                std::vector<uint32_t> blk_word_offs(h.n_blocks), blk_nwords(h.n_blocks);
-                std::vector<uint32_t> rans_offs(h.n_blocks), rans_lens(h.n_blocks);
-                std::vector<uint32_t> raw_offs(h.n_blocks), raw_lens(h.n_blocks);
+                std::vector<uint64_t> blk_word_offs(h.n_blocks);
+                std::vector<uint32_t> blk_nwords(h.n_blocks);
+                std::vector<uint64_t> rans_offs(h.n_blocks), raw_offs(h.n_blocks);
+                std::vector<uint32_t> rans_lens(h.n_blocks), raw_lens(h.n_blocks);
                 std::vector<uint32_t> flat_rans;
                 std::vector<uint8_t> flat_raw;
-                uint32_t total_words = 0;
+                uint64_t total_words = 0;
 
                 for (uint32_t b = 0; b < h.n_blocks; ++b) {
                     blk_word_offs[b] = total_words;
                     blk_nwords[b] = h.blocks[b].n_words;
                     total_words += h.blocks[b].n_words;
-                    rans_offs[b] = static_cast<uint32_t>(flat_rans.size());
+                    rans_offs[b] = static_cast<uint64_t>(flat_rans.size());
                     rans_lens[b] = static_cast<uint32_t>(h.blocks[b].rans_words.size());
                     flat_rans.insert(flat_rans.end(), h.blocks[b].rans_words.begin(), h.blocks[b].rans_words.end());
-                    raw_offs[b] = static_cast<uint32_t>(flat_raw.size());
+                    raw_offs[b] = static_cast<uint64_t>(flat_raw.size());
                     raw_lens[b] = static_cast<uint32_t>(h.blocks[b].raw_bytes.size());
                     flat_raw.insert(flat_raw.end(), h.blocks[b].raw_bytes.begin(), h.blocks[b].raw_bytes.end());
                 }
 
-                uint32_t *d_wo = nullptr, *d_nw = nullptr, *d_ri = nullptr, *d_ro = nullptr, *d_rl = nullptr;
-                uint32_t *d_rawo = nullptr, *d_rawl = nullptr;
+                uint64_t *d_wo = nullptr, *d_ro = nullptr, *d_rawo = nullptr;
+                uint32_t *d_nw = nullptr, *d_ri = nullptr, *d_rl = nullptr, *d_rawl = nullptr;
                 uint8_t *d_rawi = nullptr, *d_out = nullptr;
                 int16_t* d_conv_st = nullptr;
                 int32_t* d_ssm_st = nullptr;
                 int* d_ok = nullptr;
                 BlockStats* d_st = nullptr;
 
-                CUDA_CHECK(cudaMalloc(&d_wo, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_wo, h.n_blocks * sizeof(uint64_t)));
                 CUDA_CHECK(cudaMalloc(&d_nw, h.n_blocks * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMalloc(&d_ri, std::max<size_t>(1, flat_rans.size()) * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_ro, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_ro, h.n_blocks * sizeof(uint64_t)));
                 CUDA_CHECK(cudaMalloc(&d_rl, h.n_blocks * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMalloc(&d_rawi, std::max<size_t>(1, flat_raw.size())));
-                CUDA_CHECK(cudaMalloc(&d_rawo, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rawo, h.n_blocks * sizeof(uint64_t)));
                 CUDA_CHECK(cudaMalloc(&d_rawl, h.n_blocks * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(h.n_blocks) * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
                 CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(h.n_blocks) * m.d_inner * m.d_state * sizeof(int32_t)));
@@ -1332,14 +1350,18 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMalloc(&d_ok, h.n_blocks * sizeof(int)));
                 CUDA_CHECK(cudaMalloc(&d_st, h.n_blocks * sizeof(BlockStats)));
 
+                // Preallocate host outputs before CUDA event timing
+                std::vector<int> h_ok(h.n_blocks, 0);
+                std::vector<BlockStats> h_st(h.n_blocks);
+
                 CUDA_CHECK(cudaEventRecord(ev0));
-                CUDA_CHECK(cudaMemcpy(d_wo, blk_word_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_wo, blk_word_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_nw, blk_nwords.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
                 if (!flat_rans.empty()) CUDA_CHECK(cudaMemcpy(d_ri, flat_rans.data(), flat_rans.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_ro, rans_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_ro, rans_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_rl, rans_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
                 if (!flat_raw.empty()) CUDA_CHECK(cudaMemcpy(d_rawi, flat_raw.data(), flat_raw.size(), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_rawo, raw_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_rawo, raw_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_rawl, raw_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaEventRecord(ev1));
 
@@ -1350,17 +1372,17 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaGetLastError());
                 CUDA_CHECK(cudaEventRecord(ev2));
 
-                std::vector<int> h_ok(h.n_blocks, 0);
-                std::vector<BlockStats> h_st(h.n_blocks);
                 CUDA_CHECK(cudaMemcpy(out_buf.data(), d_out, static_cast<size_t>(total_words) * 4, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_ok.data(), d_ok, h.n_blocks * sizeof(int), cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, h.n_blocks * sizeof(BlockStats), cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaEventRecord(ev3));
                 CUDA_CHECK(cudaEventSynchronize(ev3));
 
-                CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
-                CUDA_CHECK(cudaEventElapsedTime(&dec_ms, ev1, ev2));
-                CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev2, ev3));
+                float t_h2d = 0, t_dec = 0, t_d2h = 0;
+                CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
+                CUDA_CHECK(cudaEventElapsedTime(&t_dec, ev1, ev2));
+                CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev2, ev3));
+                h2d_ms = t_h2d; dec_ms = t_dec; d2h_ms = t_d2h;
 
                 for (uint32_t b = 0; b < h.n_blocks; ++b) {
                     if (!h_ok[b]) throw std::runtime_error("GPU decode failed or state/cursor mismatch in block " + std::to_string(b));
@@ -1376,12 +1398,13 @@ int main(int argc, char** argv) {
             if (!fout) throw std::runtime_error("Failed to open output: " + out_path);
             if (!out_buf.empty()) fout.write(reinterpret_cast<const char*>(out_buf.data()), out_buf.size());
 
-            double total_ms = static_cast<double>(h2d_ms + dec_ms + d2h_ms);
-            print_json_metrics("gpu-decode", h.orig_len, in_buf.size(), m.model_file_bytes, total_ms, h.block_bytes, 1, tot);
+            double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+            double gpu_ms = h2d_ms + dec_ms + d2h_ms;
+            print_json_metrics("gpu-decode", h.orig_len, in_buf.size(), m.model_file_bytes, gpu_ms, h.block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
-                    "{\"profile\":\"gpu-decode\",\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"total_ms\":%.3f}\n",
-                    h2d_ms, dec_ms, d2h_ms, total_ms);
+                    "{\"profile\":\"gpu-decode\",\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                    h2d_ms, dec_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else {

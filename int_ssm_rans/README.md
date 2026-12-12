@@ -20,7 +20,7 @@ Self-contained prototype extending BOA Constrictor / HydraBOA with two orthogona
 | :--- | :--- |
 | `int_hydra_common.hpp` | Frozen integer arithmetic, `IHM1` model loader, `IHB1` container I/O, 16-bit CDF/rANS primitives (shared by CPU & CUDA) |
 | `int_hydra_codec.cpp` | Standalone zero-float CPU reference encoder (`encode-prefill`, `encode-stream`) & decoder (`decode`) |
-| `int_hydra_gpu.cu` | Bit-exact CUDA GPU port (batched associative integer GEMMs + register-resident SSM scan + warp-parallel CDF/1-step symbol decode + CUDA event profiling) |
+| `int_hydra_gpu.cu` | Bit-exact CUDA GPU port (wave-batched associative integer GEMMs with `--max-batch-blocks`, thread-local SSM scan, warp-parallel 16-bit CDF + 1-step symbol decode, CUDA event + wall-clock profiling) |
 | `int_hydra_core.py` | Python integer reference, `W8A8` activation-shift calibration (incl. `dt_proj`), `.ihm` exporter, cross-language trace builder |
 | `gated_hydra.py` | `GatedHydraBOA` PyTorch model, MSB-first helper, and train/export CLI (CPU or CUDA) |
 | `test_cpu_golden.py` | End-to-end UBSan fixture suite, real threshold-tie check, batch invariance, causality, and Python==C++ trace verification |
@@ -58,4 +58,4 @@ g++ -O3 -march=native -std=c++17 -pthread -Wall -Wextra \
 uv run modal run int_ssm_rans/modal_gpu_bench.py
 ```
 
-This compiles both `int_hydra_cli` and `int_hydra_gpu`, trains `GatedHydraBOA` on an 80/10/10 held-out CMS split, asserts **CPU `.ihb` == GPU `.ihb` bit-for-bit** plus **CPU→GPU and GPU→CPU byte-exact roundtrips**, and writes stage-by-stage GPU timings to `int_ssm_rans/modal_gpu_results.json`.
+This compiles both `int_hydra_cli` and `int_hydra_gpu`, trains `GatedHydraBOA` on an 80/10/10 held-out CMS split, exports both `W8A16_mixed` and `W8A8_bulk`, asserts **CPU `.ihb` == GPU `.ihb` bit-for-bit** plus **CPU→GPU and GPU→CPU byte-exact roundtrips** on both modes, benchmarks wave-batched full 50 MB CMS (`--max-batch-blocks 512`, ~1.6 GiB VRAM peak on T4), and writes CUDA stage + wall-clock timings to `int_ssm_rans/modal_gpu_results.json`.

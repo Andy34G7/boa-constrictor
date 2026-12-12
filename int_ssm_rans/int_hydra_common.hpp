@@ -348,6 +348,7 @@ struct ByteReader {
     }
 
     void read_vec_u8(std::vector<uint8_t>& v, size_t n) {
+        if (pos + n > len) throw std::runtime_error("Unexpected EOF reading u8 vector");
         v.resize(n);
         read_bytes(v.data(), n);
     }
@@ -429,6 +430,7 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
         throw std::runtime_error("d_model must be power of 2 in [1..256]");
     }
     if (m.d_inner == 0 || m.d_inner > 256) throw std::runtime_error("d_inner must be in [1..256]");
+    if (m.dt_rank == 0 || m.d_state == 0) throw std::runtime_error("dt_rank and d_state must be positive");
     if (static_cast<uint64_t>(m.dt_rank) + 2ULL * static_cast<uint64_t>(m.d_state) > 128ULL) {
         throw std::runtime_error("dt_rank + 2*d_state exceeds 128");
     }
@@ -487,6 +489,7 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     r.read_vec_u32(m.softplus_lut, SILU_LEN);
     r.read_vec_u32(m.exp_neg_lut, EXP_NEG_LEN);
     r.read_vec_u32(m.sm_exp_lut, SM_EXP_LEN);
+    if (m.sm_exp_lut[0] == 0) throw std::runtime_error("sm_exp_lut[0] must be > 0");
 
     if (r.pos != r.len) throw std::runtime_error("Trailing bytes in IHM1 model file");
     return m;

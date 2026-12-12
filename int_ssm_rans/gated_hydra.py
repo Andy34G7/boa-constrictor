@@ -103,8 +103,12 @@ def train_gated_hydra(
     n_blk = len(train_msb_u8) // block_bytes
     blocks = train_msb_u8[: n_blk * block_bytes].reshape(n_blk, block_bytes)
     n_batches = n_blk // batch_size
+    if n_batches <= 0:
+        raise ValueError(f"Training split too small: {n_blk} blocks for batch_size={batch_size}")
 
     n_val = len(val_msb_u8) // block_bytes
+    if n_val <= 0:
+        raise ValueError(f"Validation split too small: {len(val_msb_u8)} bytes for block_bytes={block_bytes}")
     val_blocks = val_msb_u8[: n_val * block_bytes].reshape(n_val, block_bytes)
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
@@ -135,15 +139,21 @@ def train_gated_hydra(
             )
             not_all_zero = ~((w[:, :, 0] == 0) & (w[:, :, 1] == 0) & (w[:, :, 2] == 0) & (w[:, :, 3] == 0))
             l16_tgt = ((w[:, :, 2] == 0) & (w[:, :, 3] == 0)).long()
-            loss_l16 = F.cross_entropy(l16_logits[not_all_zero], l16_tgt[not_all_zero])
+            loss_l16 = (
+                F.cross_entropy(l16_logits[not_all_zero], l16_tgt[not_all_zero])
+                if not_all_zero.any() else torch.tensor(0.0, device=device)
+            )
 
             reaches_gate = not_all_zero & (~((w[:, :, 2] == 0) & (w[:, :, 3] == 0)))
-            with torch.no_grad():
-                lp = F.log_softmax(logits.detach().reshape(batch_size, -1, 4, 256), dim=-1)
-                b2 = -lp[:, :, 2, :].gather(-1, w[:, :, 2:3]).squeeze(-1) / math.log(2.0)
-                b3 = -lp[:, :, 3, :].gather(-1, w[:, :, 3:4]).squeeze(-1) / math.log(2.0)
-                bits_23 = b2 + b3
-            loss_gate = F.smooth_l1_loss(gate_pred[reaches_gate], bits_23[reaches_gate])
+            if reaches_gate.any():
+                with torch.no_grad():
+                    lp = F.log_softmax(logits.detach().reshape(batch_size, -1, 4, 256), dim=-1)
+                    b2 = -lp[:, :, 2, :].gather(-1, w[:, :, 2:3]).squeeze(-1) / math.log(2.0)
+                    b3 = -lp[:, :, 3, :].gather(-1, w[:, :, 3:4]).squeeze(-1) / math.log(2.0)
+                    bits_23 = b2 + b3
+                loss_gate = F.smooth_l1_loss(gate_pred[reaches_gate], bits_23[reaches_gate])
+            else:
+                loss_gate = torch.tensor(0.0, device=device)
 
             loss = ce_main + 0.1 * loss_z + 0.1 * loss_l16 + 0.05 * loss_gate
             loss.backward()

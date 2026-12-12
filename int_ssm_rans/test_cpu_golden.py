@@ -20,6 +20,7 @@ import torch
 from hydra_model import HydraBOA
 from int_hydra_core import (
     QLinear,
+    calibrate_act_rshifts,
     export_int_model,
     python_build_event_trace,
     quantize_hydra_from_torch,
@@ -147,41 +148,50 @@ def main():
             assert rc != 0
         print("[PASS] Truncated & corrupted container payloads cleanly rejected under UBSan")
 
-        # 2) Batch invariance + causality + Python==C++ parity on real CMS slice (or synthetic fallback)
+        # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():
             raw = np.fromfile(DATA_PATH, dtype=np.uint8)
-            sample = raw[475_000 * 96 : 475_000 * 96 + 8 * 3840].tobytes()
+            sample32 = raw[475_000 * 96 : 475_000 * 96 + 32 * 3840].tobytes()
+            calib_bytes = raw[0 : 8 * 3840].tobytes()
         else:
-            sample = rng.integers(0, 256, size=8 * 3840, dtype=np.uint8).tobytes()
+            sample32 = rng.integers(0, 256, size=32 * 3840, dtype=np.uint8).tobytes()
+            calib_bytes = sample32[: 8 * 3840]
 
-        blks = np.frombuffer(sample, dtype=np.uint8).reshape(8, 960, 4)
-        H8 = base_im.forward_backbone_prefill(blks)
-        H1 = base_im.forward_backbone_prefill(blks[0:1])[0]
-        assert np.array_equal(H8[0], H1)
+        x_cal = torch.from_numpy(np.frombuffer(calib_bytes, dtype=np.uint8).reshape(8, 3840).astype(np.int64))
+        shifts = calibrate_act_rshifts(model, x_cal)
+        bulk_im = quantize_hydra_from_torch(model, mode="W8A8_bulk", msb_first=False, calib_act_rshift=shifts)
 
-        perm = [7, 2, 0, 5, 3, 1, 6, 4]
-        st = base_im.init_state(8)
-        Hs = np.empty((8, 960, base_im.d_model), dtype=np.int16)
-        for t in range(960):
-            Hs[:, t, :], st = base_im.step_backbone(None if t == 0 else blks[perm, t - 1, :], st, batch_size=8)
-        for i, oi in enumerate(perm):
-            assert np.array_equal(Hs[i], H8[oi])
+        blks32 = np.frombuffer(sample32, dtype=np.uint8).reshape(32, 960, 4)
+        sample8 = sample32[: 8 * 3840]
 
-        mut = blks[0:1].copy()
-        mut[0, 10:, :] ^= 0xFF
-        Hm = base_im.forward_backbone_prefill(mut)[0]
-        assert np.array_equal(H1[:11], Hm[:11]) and not np.array_equal(H1[11], Hm[11])
+        for mlabel, mim in [("W8A16_mixed", base_im), ("W8A8_bulk", bulk_im)]:
+            H32 = mim.forward_backbone_prefill(blks32)
+            H1 = mim.forward_backbone_prefill(blks32[0:1])[0]
+            assert np.array_equal(H32[0], H1)
 
-        ihm_b = tmp / "base.ihm"
-        export_int_model(base_im, ihm_b)
-        sin, sih, strc, sout = tmp / "s.in", tmp / "s.ihb", tmp / "s.tr", tmp / "s.out"
-        sin.write_bytes(sample)
-        run_cli(cli_rel, ["encode-prefill", str(ihm_b), str(sin), str(sih), "--block-bytes", "3840", "--threads", "4", "--dump-trace", str(strc)])
-        run_cli(cli_rel, ["decode", str(ihm_b), str(sih), str(sout), "--threads", "4"])
-        assert sout.read_bytes() == sample
-        py_tr, _ = python_build_event_trace(base_im, sample, block_bytes=3840)
-        assert py_tr == strc.read_bytes()
-        print(f"[PASS] Batch invariance, causality & Python==C++ parity ({len(py_tr)//4:,} events, 0 diffs)")
+            perm = [7, 2, 0, 5, 3, 1, 6, 4]
+            st = mim.init_state(8)
+            Hs = np.empty((8, 960, mim.d_model), dtype=np.int16)
+            for t in range(960):
+                Hs[:, t, :], st = mim.step_backbone(None if t == 0 else blks32[perm, t - 1, :], st, batch_size=8)
+            for i, oi in enumerate(perm):
+                assert np.array_equal(Hs[i], H32[oi])
+
+            mut = blks32[0:1].copy()
+            mut[0, 10:, :] ^= 0xFF
+            Hm = mim.forward_backbone_prefill(mut)[0]
+            assert np.array_equal(H1[:11], Hm[:11]) and not np.array_equal(H1[11], Hm[11])
+
+            ihm_b = tmp / f"{mlabel}.ihm"
+            export_int_model(mim, ihm_b)
+            sin, sih, strc, sout = tmp / f"{mlabel}.in", tmp / f"{mlabel}.ihb", tmp / f"{mlabel}.tr", tmp / f"{mlabel}.out"
+            sin.write_bytes(sample8)
+            run_cli(cli_rel, ["encode-prefill", str(ihm_b), str(sin), str(sih), "--block-bytes", "3840", "--threads", "4", "--dump-trace", str(strc)])
+            run_cli(cli_rel, ["decode", str(ihm_b), str(sih), str(sout), "--threads", "4"])
+            assert sout.read_bytes() == sample8
+            py_tr, _ = python_build_event_trace(mim, sample8, block_bytes=3840)
+            assert py_tr == strc.read_bytes()
+            print(f"[PASS] {mlabel}: B=1==B=8(shuf)==B=32, causality & Python==C++ parity ({len(py_tr)//4:,} events, 0 diffs)")
 
 
 if __name__ == "__main__":
