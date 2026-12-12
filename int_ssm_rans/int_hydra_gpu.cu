@@ -1,0 +1,1394 @@
+// Bit-Exact CUDA GPU Port of Integer-Deterministic HydraBOA + 16-bit rANS Codec (IHM1 / IHB1)
+// Shares frozen integer arithmetic, IHM1 loader, and IHB1 container format with int_hydra_codec.cpp
+// via int_hydra_common.hpp.
+//
+// Guarantees bit-for-bit identical compressed .ihb streams and reconstructed bytes between
+// CPU (int_hydra_cli) and CUDA GPU (int_hydra_gpu) across batch sizes and hardware!
+//
+// Compile (on CUDA machine / Modal):
+//   nvcc -O3 -std=c++17 -arch=sm_75 int_hydra_gpu.cu -o int_hydra_gpu
+//   (use -arch=sm_80 for A100, -arch=sm_86 for A10G/RTX30xx, -arch=sm_89 for L4/RTX40xx, -arch=sm_120 for RTX50xx)
+//
+// Usage:
+//   ./int_hydra_gpu encode <model.ihm> <input.bin> <output.ihb> [--block-bytes 3840] [--profile]
+//   ./int_hydra_gpu decode <model.ihm> <input.ihb> <output.bin> [--profile]
+
+#include "int_hydra_common.hpp"
+
+#include <cuda_runtime.h>
+#include <iostream>
+
+using namespace ih;
+
+#define CUDA_CHECK(call)                                                                          \
+    do {                                                                                          \
+        cudaError_t _err = (call);                                                                \
+        if (_err != cudaSuccess) {                                                                \
+            throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" +             \
+                                     std::to_string(__LINE__) + ": " + cudaGetErrorString(_err)); \
+        }                                                                                         \
+    } while (0)
+
+// ── Device Model Descriptors (POD, passed by value to kernels) ──
+
+struct QLinearDev {
+    uint32_t out_dim;
+    uint32_t in_dim;
+    uint32_t act_is_i8;
+    uint32_t act_rshift;
+    const int8_t* w_q;
+    const int32_t* mul;
+    const int32_t* b_q;
+};
+
+struct IntHydraModelDev {
+    uint32_t d_model, d_inner, d_state, dt_rank, d_conv, K, vocab_size;
+    int32_t ent_gate_thresh_q8;
+    bool msb_first, has_zero_head, has_low16_head, has_ent_gate;
+
+    const int16_t* byte_embed_q10;
+    const int16_t* bos_embed_q10;
+    QLinearDev chunk_proj;
+    const int16_t* ln1_g;
+    const int16_t* ln1_b;
+    QLinearDev in_proj;
+    const int8_t* conv_w_q;
+    const int32_t* conv_mul;
+    const int32_t* conv_b_q;
+    QLinearDev x_proj;
+    QLinearDev dt_proj;
+    const int32_t* A_neg_q10;
+    const int16_t* D_q10;
+    QLinearDev out_proj;
+    const int16_t* ln2_g;
+    const int16_t* ln2_b;
+    QLinearDev ff1;
+    QLinearDev ff2;
+    const int16_t* bnorm_g;
+    const int16_t* bnorm_b;
+
+    QLinearDev head_fc1[4];
+    QLinearDev head_fc2[4];
+    QLinearDev zero_fc1, zero_fc2;
+    QLinearDev low16_fc1, low16_fc2;
+    QLinearDev gate_fc1, gate_fc2;
+
+    const int16_t* silu_lut;
+    const int16_t* gelu_lut;
+    const uint32_t* softplus_lut;
+    const uint32_t* exp_neg_lut;
+    const uint32_t* sm_exp_lut;
+};
+
+// RAII holder for all device model allocations
+struct DeviceModelOwner {
+    IntHydraModelDev d{};
+    std::vector<void*> ptrs;
+
+    template <typename T>
+    const T* upload(const std::vector<T>& v) {
+        if (v.empty()) return nullptr;
+        T* p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(T)));
+        CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        ptrs.push_back(p);
+        return p;
+    }
+
+    QLinearDev upload_ql(const QLinearHost& h) {
+        QLinearDev q{};
+        q.out_dim = h.out_dim;
+        q.in_dim = h.in_dim;
+        q.act_is_i8 = h.act_is_i8;
+        q.act_rshift = h.act_rshift;
+        q.w_q = upload(h.w_q);
+        q.mul = upload(h.mul);
+        q.b_q = upload(h.b_q);
+        return q;
+    }
+
+    explicit DeviceModelOwner(const IntHydraModelHost& m) {
+        d.d_model = m.d_model;
+        d.d_inner = m.d_inner;
+        d.d_state = m.d_state;
+        d.dt_rank = m.dt_rank;
+        d.d_conv = m.d_conv;
+        d.K = m.K;
+        d.vocab_size = m.vocab_size;
+        d.ent_gate_thresh_q8 = m.ent_gate_thresh_q8;
+        d.msb_first = m.msb_first;
+        d.has_zero_head = m.has_zero_head;
+        d.has_low16_head = m.has_low16_head;
+        d.has_ent_gate = m.has_ent_gate;
+
+        d.byte_embed_q10 = upload(m.byte_embed_q10);
+        d.bos_embed_q10 = upload(m.bos_embed_q10);
+        d.chunk_proj = upload_ql(m.chunk_proj);
+        d.ln1_g = upload(m.ln1_g);
+        d.ln1_b = upload(m.ln1_b);
+        d.in_proj = upload_ql(m.in_proj);
+        d.conv_w_q = upload(m.conv_w_q);
+        d.conv_mul = upload(m.conv_mul);
+        d.conv_b_q = upload(m.conv_b_q);
+        d.x_proj = upload_ql(m.x_proj);
+        d.dt_proj = upload_ql(m.dt_proj);
+        d.A_neg_q10 = upload(m.A_neg_q10);
+        d.D_q10 = upload(m.D_q10);
+        d.out_proj = upload_ql(m.out_proj);
+        d.ln2_g = upload(m.ln2_g);
+        d.ln2_b = upload(m.ln2_b);
+        d.ff1 = upload_ql(m.ff1);
+        d.ff2 = upload_ql(m.ff2);
+        d.bnorm_g = upload(m.bnorm_g);
+        d.bnorm_b = upload(m.bnorm_b);
+
+        for (uint32_t k = 0; k < m.K; ++k) {
+            d.head_fc1[k] = upload_ql(m.head_fc1[k]);
+            d.head_fc2[k] = upload_ql(m.head_fc2[k]);
+        }
+        if (m.has_zero_head) {
+            d.zero_fc1 = upload_ql(m.zero_fc1);
+            d.zero_fc2 = upload_ql(m.zero_fc2);
+        }
+        if (m.has_low16_head) {
+            d.low16_fc1 = upload_ql(m.low16_fc1);
+            d.low16_fc2 = upload_ql(m.low16_fc2);
+        }
+        if (m.has_ent_gate) {
+            d.gate_fc1 = upload_ql(m.gate_fc1);
+            d.gate_fc2 = upload_ql(m.gate_fc2);
+        }
+
+        d.silu_lut = upload(m.silu_lut);
+        d.gelu_lut = upload(m.gelu_lut);
+        d.softplus_lut = upload(m.softplus_lut);
+        d.exp_neg_lut = upload(m.exp_neg_lut);
+        d.sm_exp_lut = upload(m.sm_exp_lut);
+    }
+
+    ~DeviceModelOwner() {
+        for (void* p : ptrs) cudaFree(p);
+    }
+};
+
+// ── Device Helper Primitives (Warp-Parallel Exact Integer Math) ──
+
+__device__ static inline int64_t exact_dot_i8_i8(const int8_t* xq, const int8_t* wrow, uint32_t in_dim) {
+    int32_t acc = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    // Hardware __dp4a 4-way INT8 dot product (exact associative int32; max |acc| <= 127*127*1024 = 16.5M << 2^31)
+    if (((in_dim & 3U) == 0U) &&
+        ((reinterpret_cast<uintptr_t>(xq) & 3U) == 0U) &&
+        ((reinterpret_cast<uintptr_t>(wrow) & 3U) == 0U)) {
+        const int* x4 = reinterpret_cast<const int*>(xq);
+        const int* w4 = reinterpret_cast<const int*>(wrow);
+        uint32_t n4 = in_dim >> 2;
+        for (uint32_t j = 0; j < n4; ++j) {
+            acc = __dp4a(x4[j], w4[j], acc);
+        }
+        return static_cast<int64_t>(acc);
+    }
+#endif
+    for (uint32_t j = 0; j < in_dim; ++j) {
+        acc += static_cast<int32_t>(xq[j]) * static_cast<int32_t>(wrow[j]);
+    }
+    return static_cast<int64_t>(acc);
+}
+
+// Warp-cooperative QLinear: x is in __shared__, out is in __shared__, s_xq[1024] is 4-byte-aligned scratch
+__device__ static inline void warp_qlinear_row(
+    const QLinearDev& ql,
+    const int16_t* s_x,
+    int16_t* s_out,
+    int8_t* s_xq,
+    int lane
+) {
+    if (ql.act_is_i8) {
+        for (uint32_t j = static_cast<uint32_t>(lane); j < ql.in_dim; j += 32U) {
+            s_xq[j] = clamp_i8_sym(q_shift_round(static_cast<int64_t>(s_x[j]), static_cast<int>(ql.act_rshift)));
+        }
+        __syncwarp();
+        for (uint32_t o = static_cast<uint32_t>(lane); o < ql.out_dim; o += 32U) {
+            const int8_t* wrow = ql.w_q + static_cast<size_t>(o) * ql.in_dim;
+            int64_t acc = exact_dot_i8_i8(s_xq, wrow, ql.in_dim);
+            int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[o]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[o]);
+            s_out[o] = clamp_i16(scaled);
+        }
+    } else {
+        for (uint32_t o = static_cast<uint32_t>(lane); o < ql.out_dim; o += 32U) {
+            const int8_t* wrow = ql.w_q + static_cast<size_t>(o) * ql.in_dim;
+            int64_t acc = 0;
+            for (uint32_t j = 0; j < ql.in_dim; ++j) {
+                acc += static_cast<int64_t>(s_x[j]) * static_cast<int64_t>(wrow[j]);
+            }
+            int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[o]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[o]);
+            s_out[o] = clamp_i16(scaled);
+        }
+    }
+    __syncwarp();
+}
+
+// Warp-parallel 256-way cumulative integer CDF (100% bit-identical to ih::int_cdf_from_logits)
+__device__ static inline void warp_build_cdf256(
+    const int16_t* s_logits,
+    const uint32_t* sm_lut,
+    uint32_t* s_w,
+    uint32_t* s_cdf,
+    uint64_t* s_lane_pref,
+    int lane
+) {
+    // 1. Warp max reduction across 256 int16 logits (8 per lane)
+    int32_t lmax = static_cast<int32_t>(s_logits[lane * 8]);
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        int32_t v = static_cast<int32_t>(s_logits[lane * 8 + i]);
+        if (v > lmax) lmax = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        int32_t other = __shfl_down_sync(0xFFFFFFFFU, lmax, off);
+        if (other > lmax) lmax = other;
+    }
+    int64_t max_z = static_cast<int64_t>(__shfl_sync(0xFFFFFFFFU, lmax, 0));
+
+    // 2. Lookup exp weights & local 8-element sum
+    uint64_t lsum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int idx = lane * 8 + i;
+        int64_t d = max_z - static_cast<int64_t>(s_logits[idx]);
+        if (d < 0) d = 0;
+        if (d >= SM_EXP_LEN) d = SM_EXP_LEN - 1;
+        uint32_t wi = sm_lut[d];
+        s_w[idx] = wi;
+        lsum += static_cast<uint64_t>(wi);
+    }
+    s_lane_pref[lane] = lsum;
+    __syncwarp();
+
+    // 3. Exact uint64 prefix sum over 32 lane totals on lane 0 (strictly deterministic)
+    if (lane == 0) {
+        uint64_t running = 0;
+        for (int l = 0; l < 32; ++l) {
+            uint64_t v = s_lane_pref[l];
+            s_lane_pref[l] = running;
+            running += v;
+        }
+        s_lane_pref[32] = running; // Total S
+        s_cdf[256] = RANS_M;
+    }
+    __syncwarp();
+
+    // 4. Parallel cumulative CDF write (8 entries per lane)
+    uint64_t S = s_lane_pref[32];
+    uint64_t P = s_lane_pref[lane];
+    constexpr uint64_t FREE_W = static_cast<uint64_t>(RANS_M - 256U);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t idx = static_cast<uint32_t>(lane * 8 + i);
+        s_cdf[idx] = idx + static_cast<uint32_t>((FREE_W * P) / S);
+        P += static_cast<uint64_t>(s_w[idx]);
+    }
+    __syncwarp();
+}
+
+// Warp-parallel 1-step 256-way symbol search (replaces 256-iteration linear scan!)
+__device__ static inline uint32_t warp_find_symbol256(
+    const uint32_t* s_cdf,
+    uint32_t slot,
+    uint32_t* s_found,
+    int lane
+) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t idx = static_cast<uint32_t>(lane * 8 + i);
+        if (s_cdf[idx] <= slot && slot < s_cdf[idx + 1]) {
+            *s_found = idx;
+        }
+    }
+    __syncwarp();
+    return *s_found;
+}
+
+// ── PREFILL ENCODE KERNELS (Parallel across ALL blocks x timesteps!) ──
+
+// 1. Convert raw bytes into model-order words [total_words, 4] and prepare chunk_proj inputs for t > 0
+__global__ void ker_prepare_words_and_embeds(
+    IntHydraModelDev m,
+    const uint8_t* raw_in,
+    const uint32_t* blk_word_offs,
+    const uint32_t* blk_nwords,
+    uint32_t n_blocks,
+    uint8_t* words_m_out,   // [total_words * 4]
+    int16_t* chunk_in_out   // [total_words * 4 * D] (slot t holds embeds of word t-1 for t>0)
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    uint32_t nw = blk_nwords[b];
+    uint32_t t = blockIdx.y * blockDim.x + threadIdx.x;
+    if (t >= nw) return;
+
+    uint32_t widx = blk_word_offs[b] + t;
+    const uint8_t* src = raw_in + static_cast<size_t>(widx) * 4;
+    uint8_t* dst = words_m_out + static_cast<size_t>(widx) * 4;
+    uint8_t w[4];
+    if (m.msb_first) {
+        w[0] = src[3]; w[1] = src[2]; w[2] = src[1]; w[3] = src[0];
+    } else {
+        w[0] = src[0]; w[1] = src[1]; w[2] = src[2]; w[3] = src[3];
+    }
+    dst[0] = w[0]; dst[1] = w[1]; dst[2] = w[2]; dst[3] = w[3];
+
+    // If t + 1 < nw, this word is the shifted backbone input for position (widx + 1)
+    if (t + 1 < nw) {
+        int16_t* cdst = chunk_in_out + static_cast<size_t>(widx + 1) * (4 * m.d_model);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(w[k]) * m.d_model;
+            for (uint32_t d = 0; d < m.d_model; ++d) {
+                cdst[k * m.d_model + d] = emb[d];
+            }
+        }
+    }
+}
+
+// 2. Bulk Associative Integer GEMM kernel: [M, in_dim] x [out_dim, in_dim]^T -> [M, out_dim]
+//    Uses exact int32/__dp4a (W8A8) or exact int64 (W8A16) — bit-identical to CPU across any batch M!
+__global__ void ker_qlinear_batch(
+    QLinearDev ql,
+    const int16_t* X,
+    int16_t* Out,
+    uint32_t M
+) {
+    // M (rows) on blockIdx.x (up to 2^31-1); out_dim on blockIdx.y (<= 256)
+    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t col = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= M || col >= ql.out_dim) return;
+
+    const int16_t* xrow = X + static_cast<size_t>(row) * ql.in_dim;
+    const int8_t* wrow = ql.w_q + static_cast<size_t>(col) * ql.in_dim;
+    int64_t acc = 0;
+
+    if (ql.act_is_i8) {
+        int32_t acc32 = 0;
+        for (uint32_t j = 0; j < ql.in_dim; ++j) {
+            int8_t xq = clamp_i8_sym(q_shift_round(static_cast<int64_t>(xrow[j]), static_cast<int>(ql.act_rshift)));
+            acc32 += static_cast<int32_t>(xq) * static_cast<int32_t>(wrow[j]);
+        }
+        acc = static_cast<int64_t>(acc32);
+    } else {
+        for (uint32_t j = 0; j < ql.in_dim; ++j) {
+            acc += static_cast<int64_t>(xrow[j]) * static_cast<int64_t>(wrow[j]);
+        }
+    }
+
+    int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[col]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[col]);
+    Out[static_cast<size_t>(row) * ql.out_dim + col] = clamp_i16(scaled);
+}
+
+// Overwrite position t==0 of each block in x_seq with bos_embed_q10
+__global__ void ker_insert_bos(
+    const int16_t* bos_embed,
+    const uint32_t* blk_word_offs,
+    uint32_t n_blocks,
+    uint32_t D,
+    int16_t* x_seq
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t d = threadIdx.x;
+    if (b >= n_blocks || d >= D) return;
+    x_seq[static_cast<size_t>(blk_word_offs[b]) * D + d] = bos_embed[d];
+}
+
+// 3. Parallel Integer LayerNorm across M rows (1 thread per row -> exact canonical reduction)
+__global__ void ker_layernorm_batch(
+    const int16_t* X,
+    const int16_t* g,
+    const int16_t* b,
+    int16_t* Out,
+    uint32_t M,
+    uint32_t D
+) {
+    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M) return;
+    int_layernorm_row(X + static_cast<size_t>(row) * D, g, b, Out + static_cast<size_t>(row) * D, D);
+}
+
+// 4. Parallel Causal Conv1D + SiLU across (block, t, ed)
+__global__ void ker_conv1d_silu_prefill(
+    IntHydraModelDev m,
+    const int16_t* xz_seq,   // [total_words, 2*ED]
+    const uint32_t* blk_word_offs,
+    const uint32_t* blk_nwords,
+    uint32_t n_blocks,
+    int16_t* xs_seq,         // [total_words, ED]
+    int16_t* zs_seq          // [total_words, ED]
+) {
+    // n_blocks on blockIdx.x (up to 2^31-1); timestep t on blockIdx.y (<= 65535)
+    uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    uint32_t nw = blk_nwords[b];
+    uint32_t ed = threadIdx.x;
+    uint32_t t = blockIdx.y;
+    if (t >= nw || ed >= m.d_inner) return;
+
+    uint32_t base_w = blk_word_offs[b];
+    uint32_t widx = base_w + t;
+    const int8_t* cw = m.conv_w_q + static_cast<size_t>(ed) * m.d_conv;
+    int64_t acc = 0;
+    for (uint32_t tap = 0; tap < m.d_conv; ++tap) {
+        int src_t = static_cast<int>(t) - static_cast<int>(m.d_conv - 1 - tap);
+        int16_t xv = (src_t >= 0) ? xz_seq[static_cast<size_t>(base_w + src_t) * (2 * m.d_inner) + ed] : 0;
+        acc += static_cast<int64_t>(xv) * static_cast<int64_t>(cw[tap]);
+    }
+    int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
+    int16_t zv = xz_seq[static_cast<size_t>(widx) * (2 * m.d_inner) + m.d_inner + ed];
+    xs_seq[static_cast<size_t>(widx) * m.d_inner + ed] = lut_silu(xc, m.silu_lut);
+    zs_seq[static_cast<size_t>(widx) * m.d_inner + ed] = lut_silu(zv, m.silu_lut);
+}
+
+// Extract delta slice [:, :R] from deltaBC_seq [M, R+2N] for batched dt_proj
+__global__ void ker_extract_delta(
+    const int16_t* deltaBC,
+    int16_t* delta_out,
+    uint32_t M,
+    uint32_t R,
+    uint32_t stride
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = M * R;
+    if (idx >= total) return;
+    uint32_t r = idx / R;
+    uint32_t c = idx % R;
+    delta_out[idx] = deltaBC[static_cast<size_t>(r) * stride + c];
+}
+
+// 5. Sequential-in-t, Massively-Parallel-in-(block, ed) Fixed-Point SSM Recurrence!
+//    1 thread per (block, ed): keeps h[N] completely in registers -> zero global state traffic!
+__global__ void ker_ssm_scan_blocks(
+    IntHydraModelDev m,
+    const int16_t* xs_seq,
+    const int16_t* zs_seq,
+    const int16_t* deltaBC_seq,
+    const int16_t* dt_pre_seq,
+    const uint32_t* blk_word_offs,
+    const uint32_t* blk_nwords,
+    uint32_t n_blocks,
+    int16_t* gated_seq
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t ed = threadIdx.x;
+    if (b >= n_blocks || ed >= m.d_inner) return;
+
+    const uint32_t N = m.d_state;
+    const uint32_t R = m.dt_rank;
+    const uint32_t dbc_stride = R + 2 * N;
+    const uint32_t base_w = blk_word_offs[b];
+    const uint32_t nw = blk_nwords[b];
+
+    int32_t h_reg[64];
+    for (uint32_t n = 0; n < N; ++n) h_reg[n] = 0;
+
+    const int32_t* A_row = m.A_neg_q10 + static_cast<size_t>(ed) * N;
+    const int64_t D_val = static_cast<int64_t>(m.D_q10[ed]);
+
+    for (uint32_t t = 0; t < nw; ++t) {
+        uint32_t widx = base_w + t;
+        int64_t x_val = static_cast<int64_t>(xs_seq[static_cast<size_t>(widx) * m.d_inner + ed]);
+        int64_t z_val = static_cast<int64_t>(zs_seq[static_cast<size_t>(widx) * m.d_inner + ed]);
+        int64_t dt_q14 = lut_softplus(dt_pre_seq[static_cast<size_t>(widx) * m.d_inner + ed], m.softplus_lut);
+        const int16_t* B_q10 = deltaBC_seq + static_cast<size_t>(widx) * dbc_stride + R;
+        const int16_t* C_q10 = B_q10 + N;
+
+        int64_t y_sum = 0;
+        for (uint32_t n = 0; n < N; ++n) {
+            int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+            if (u_q12 < 0) u_q12 = 0;
+            if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
+            int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+            int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
+            int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
+            int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_reg[n]), 16) + dBx_q16;
+            int32_t h_new = clamp_i32_sym(h_raw);
+            h_reg[n] = h_new;
+            y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+        }
+        int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(D_val * x_val, 10);
+        int16_t y_ssm = clamp_i16(yt);
+        gated_seq[static_cast<size_t>(widx) * m.d_inner + ed] =
+            clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * z_val, Q_ACT));
+    }
+}
+
+__global__ void ker_gelu_inplace(int16_t* X, const int16_t* gelu_lut, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) X[i] = lut_gelu(X[i], gelu_lut);
+}
+
+__global__ void ker_residual_bnorm(
+    const int16_t* x_seq,
+    const int16_t* ff_out,
+    const int16_t* g,
+    const int16_t* b,
+    int16_t* H_all,
+    uint32_t M,
+    uint32_t D
+) {
+    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M) return;
+    int16_t tmp[256];
+    const int16_t* xr = x_seq + static_cast<size_t>(row) * D;
+    const int16_t* fr = ff_out + static_cast<size_t>(row) * D;
+    for (uint32_t d = 0; d < D; ++d) {
+        tmp[d] = clamp_i16(static_cast<int64_t>(xr[d]) + static_cast<int64_t>(fr[d]));
+    }
+    int_layernorm_row(tmp, g, b, H_all + static_cast<size_t>(row) * D, D);
+}
+
+// 6. Warp-Parallel 3-Action Causal Routed Head Evaluation + Cumulative 16-bit CDF + Backward rANS Encode!
+//    1 warp (32 threads) per independent block. Only evaluates heads 1, 2, 3 on surviving words!
+__global__ void ker_routed_encode_warp(
+    IntHydraModelDev m,
+    const int16_t* H_all,
+    const uint8_t* words_m,
+    const uint32_t* blk_word_offs,
+    const uint32_t* blk_nwords,
+    uint32_t n_blocks,
+    uint32_t max_events_per_blk,
+    uint32_t max_rans_words_per_blk,
+    uint32_t max_raw_bytes_per_blk,
+    RansEvent* d_event_scratch,
+    uint32_t* d_rans_out,
+    uint32_t* d_rans_lens,
+    uint8_t* d_raw_out,
+    uint32_t* d_raw_lens,
+    BlockStats* d_stats
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    int lane = threadIdx.x;
+
+    __shared__ int16_t s_H[256];
+    __shared__ int16_t s_inp[1024];
+    __shared__ int16_t s_h1[256];
+    __shared__ alignas(4) int8_t s_xq[1024];
+    __shared__ int16_t s_logits[256];
+    __shared__ uint32_t s_w[256];
+    __shared__ uint32_t s_cdf[257];
+    __shared__ uint64_t s_lane_pref[33];
+    __shared__ uint32_t s_cdf2[3];
+    __shared__ int s_skip_flag;
+
+    uint32_t base_w = blk_word_offs[b];
+    uint32_t nw = blk_nwords[b];
+    RansEvent* evs = d_event_scratch + static_cast<size_t>(b) * max_events_per_blk;
+    uint8_t* raw_dst = d_raw_out + static_cast<size_t>(b) * max_raw_bytes_per_blk;
+    uint32_t n_ev = 0;
+    uint32_t n_raw = 0;
+
+    BlockStats st{};
+    const uint32_t D = m.d_model;
+
+    auto warp_eval_head = [&](int k, const uint8_t* w) {
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[d] = s_H[d];
+        for (int j = 0; j < k; ++j) {
+            const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(w[j]) * D;
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = emb[d];
+        }
+        __syncwarp();
+        warp_qlinear_row(m.head_fc1[k], s_inp, s_h1, s_xq, lane);
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+        __syncwarp();
+        warp_qlinear_row(m.head_fc2[k], s_h1, s_logits, s_xq, lane);
+        warp_build_cdf256(s_logits, m.sm_exp_lut, s_w, s_cdf, s_lane_pref, lane);
+    };
+
+    for (uint32_t t = 0; t < nw; ++t) {
+        const int16_t* H_g = H_all + static_cast<size_t>(base_w + t) * D;
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_H[d] = H_g[d];
+        __syncwarp();
+        const uint8_t* w = words_m + static_cast<size_t>(base_w + t) * 4;
+
+        // 1) Head 0
+        warp_eval_head(0, w);
+        if (lane == 0) {
+            st.head_exec[0]++;
+            st.cdf_builds++;
+            uint32_t s0 = w[0];
+            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s0]), static_cast<uint16_t>(s_cdf[s0 + 1] - s_cdf[s0])};
+        }
+
+        // 2) Zero-word shortcut
+        if (m.has_zero_head && w[0] == 0) {
+            warp_qlinear_row(m.zero_fc1, s_H, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+            __syncwarp();
+            warp_qlinear_row(m.zero_fc2, s_h1, s_logits, s_xq, lane);
+            if (lane == 0) {
+                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                st.cdf_builds++;
+                uint32_t is_z = (w[1] == 0 && w[2] == 0 && w[3] == 0) ? 1U : 0U;
+                evs[n_ev++] = {static_cast<uint16_t>(s_cdf2[is_z]), static_cast<uint16_t>(s_cdf2[is_z + 1] - s_cdf2[is_z])};
+                s_skip_flag = static_cast<int>(is_z);
+                if (is_z) st.zero_hits++;
+                else st.zero_misses++;
+            }
+            __syncwarp();
+            if (s_skip_flag) continue;
+        }
+
+        // 3) Head 1
+        warp_eval_head(1, w);
+        if (lane == 0) {
+            st.head_exec[1]++;
+            st.cdf_builds++;
+            uint32_t s1 = w[1];
+            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s1]), static_cast<uint16_t>(s_cdf[s1 + 1] - s_cdf[s1])};
+        }
+
+        // 4) Low16-zero shortcut
+        if (m.has_low16_head) {
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                s_inp[d] = s_H[d];
+                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(w[0]) * D + d];
+                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(w[1]) * D + d];
+            }
+            __syncwarp();
+            warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+            __syncwarp();
+            warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
+            if (lane == 0) {
+                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                st.cdf_builds++;
+                uint32_t is_l16 = (w[2] == 0 && w[3] == 0) ? 1U : 0U;
+                evs[n_ev++] = {static_cast<uint16_t>(s_cdf2[is_l16]), static_cast<uint16_t>(s_cdf2[is_l16 + 1] - s_cdf2[is_l16])};
+                s_skip_flag = static_cast<int>(is_l16);
+                if (is_l16) st.low16_hits++;
+                else st.low16_misses++;
+            }
+            __syncwarp();
+            if (s_skip_flag) continue;
+        }
+
+        // 5) Causal entropy-gated raw bypass
+        if (m.has_ent_gate) {
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                s_inp[d] = s_H[d];
+                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(w[0]) * D + d];
+                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(w[1]) * D + d];
+            }
+            __syncwarp();
+            warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+            __syncwarp();
+            warp_qlinear_row(m.gate_fc2, s_h1, s_logits, s_xq, lane);
+            if (lane == 0) {
+                int skip = (static_cast<int32_t>(s_logits[0]) >= m.ent_gate_thresh_q8) ? 1 : 0;
+                s_skip_flag = skip;
+                if (skip) {
+                    raw_dst[n_raw++] = w[2];
+                    raw_dst[n_raw++] = w[3];
+                    st.raw_bypass_words++;
+                    st.raw_side_bytes += 2;
+                }
+            }
+            __syncwarp();
+            if (s_skip_flag) continue;
+        }
+
+        // 6) Heads 2 & 3
+        warp_eval_head(2, w);
+        if (lane == 0) {
+            st.head_exec[2]++;
+            st.cdf_builds++;
+            uint32_t s2 = w[2];
+            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s2]), static_cast<uint16_t>(s_cdf[s2 + 1] - s_cdf[s2])};
+        }
+        warp_eval_head(3, w);
+        if (lane == 0) {
+            st.head_exec[3]++;
+            st.cdf_builds++;
+            uint32_t s3 = w[3];
+            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s3]), static_cast<uint16_t>(s_cdf[s3 + 1] - s_cdf[s3])};
+        }
+    }
+
+    // 7. Backward 16-bit rANS encode on lane 0 (matching CPU rans16_encode_events_reverse bit-for-bit!)
+    if (lane == 0) {
+        uint32_t* rdst = d_rans_out + static_cast<size_t>(b) * max_rans_words_per_blk;
+        uint64_t state = RANS_L;
+        uint32_t widx = 0;
+        for (int i = static_cast<int>(n_ev) - 1; i >= 0; --i) {
+            uint64_t start = evs[i].start;
+            uint64_t freq = evs[i].freq;
+            uint64_t max_state = ((RANS_L >> RANS_P) << 32) * freq;
+            if (state >= max_state) {
+                rdst[widx++] = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
+                state >>= 32;
+            }
+            state = ((state / freq) << RANS_P) + (state % freq) + start;
+        }
+        rdst[widx++] = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
+        rdst[widx++] = static_cast<uint32_t>(state >> 32);
+        // Reverse emitted words in-place
+        for (uint32_t l = 0, r = widx - 1; l < r; ++l, --r) {
+            uint32_t tmp = rdst[l];
+            rdst[l] = rdst[r];
+            rdst[r] = tmp;
+        }
+        d_rans_lens[b] = widx;
+        d_raw_lens[b] = n_raw;
+        st.rans_events = n_ev;
+        d_stats[b] = st;
+    }
+}
+
+// ── STREAMING DECODE KERNEL (1 warp per independent block, parallel across N_blocks!) ──
+
+__global__ void ker_routed_decode_warp(
+    IntHydraModelDev m,
+    const uint32_t* blk_word_offs,
+    const uint32_t* blk_nwords,
+    const uint32_t* d_rans_in,
+    const uint32_t* d_rans_offs,
+    const uint32_t* d_rans_lens,
+    const uint8_t* d_raw_in,
+    const uint32_t* d_raw_offs,
+    const uint32_t* d_raw_lens,
+    uint32_t n_blocks,
+    int16_t* d_conv_state, // [n_blocks * ED * (d_conv - 1)]
+    int32_t* d_ssm_state,  // [n_blocks * ED * N]
+    uint8_t* d_out_raw,
+    int* d_ok_flags,
+    BlockStats* d_stats
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    int lane = threadIdx.x;
+
+    __shared__ int16_t s_x[256];
+    __shared__ int16_t s_ln[256];
+    __shared__ int16_t s_xz[512];
+    __shared__ int16_t s_xs[256];
+    __shared__ int16_t s_zs[256];
+    __shared__ int16_t s_deltaBC[128];
+    __shared__ int16_t s_dt[256];
+    __shared__ int16_t s_gated[256];
+    __shared__ int16_t s_ffh[1024];
+    __shared__ int16_t s_H[256];
+    __shared__ int16_t s_inp[1024];
+    __shared__ int16_t s_h1[256];
+    __shared__ alignas(4) int8_t s_xq[1024];
+    __shared__ int16_t s_logits[256];
+    __shared__ uint32_t s_w[256];
+    __shared__ uint32_t s_cdf[257];
+    __shared__ uint64_t s_lane_pref[33];
+    __shared__ uint32_t s_cdf2[3];
+    __shared__ uint32_t s_found;
+    __shared__ uint32_t s_slot;
+    __shared__ uint8_t s_prev_w[4];
+    __shared__ uint8_t s_cur_w[4];
+    __shared__ int s_done_word;
+    __shared__ int s_err;
+
+    const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv;
+    int16_t* conv_buf = d_conv_state + static_cast<size_t>(b) * ED * (DC - 1);
+    int32_t* h_q16 = d_ssm_state + static_cast<size_t>(b) * ED * N;
+
+    for (uint32_t i = static_cast<uint32_t>(lane); i < ED * (DC - 1); i += 32U) conv_buf[i] = 0;
+    for (uint32_t i = static_cast<uint32_t>(lane); i < ED * N; i += 32U) h_q16[i] = 0;
+
+    const uint32_t* rwords = d_rans_in + d_rans_offs[b];
+    uint32_t nrw = d_rans_lens[b];
+    const uint8_t* raw_ptr = d_raw_in + d_raw_offs[b];
+    uint32_t nrb = d_raw_lens[b];
+    uint32_t nw = blk_nwords[b];
+    uint8_t* out_base = d_out_raw + static_cast<size_t>(blk_word_offs[b]) * 4;
+
+    uint64_t state = 0;
+    uint32_t ridx = 0;
+    uint32_t raw_pos = 0;
+    BlockStats st{};
+
+    if (lane == 0) {
+        s_err = 0;
+        if (nrw < 2) {
+            s_err = 1;
+        } else {
+            state = (static_cast<uint64_t>(rwords[0]) << 32) | static_cast<uint64_t>(rwords[1]);
+            ridx = 2;
+        }
+    }
+    __syncwarp();
+    if (s_err) {
+        if (lane == 0) d_ok_flags[b] = 0;
+        return;
+    }
+
+    auto rans_advance_lane0 = [&](uint32_t sym, const uint32_t* cdf_tbl) -> bool {
+        uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
+        uint32_t start = cdf_tbl[sym];
+        uint32_t freq = cdf_tbl[sym + 1] - start;
+        state = static_cast<uint64_t>(freq) * (state >> RANS_P) + static_cast<uint64_t>(slot - start);
+        if (state < RANS_L) {
+            if (ridx >= nrw) return false;
+            state = (state << 32) | static_cast<uint64_t>(rwords[ridx++]);
+        }
+        return true;
+    };
+
+    auto warp_decode_head = [&](int k) -> uint8_t {
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[d] = s_H[d];
+        for (int j = 0; j < k; ++j) {
+            const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[j]) * D;
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = emb[d];
+        }
+        __syncwarp();
+        warp_qlinear_row(m.head_fc1[k], s_inp, s_h1, s_xq, lane);
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+        __syncwarp();
+        warp_qlinear_row(m.head_fc2[k], s_h1, s_logits, s_xq, lane);
+        warp_build_cdf256(s_logits, m.sm_exp_lut, s_w, s_cdf, s_lane_pref, lane);
+        if (lane == 0) s_slot = static_cast<uint32_t>(state & (RANS_M - 1));
+        __syncwarp();
+        uint32_t sym = warp_find_symbol256(s_cdf, s_slot, &s_found, lane);
+        if (lane == 0) {
+            st.head_exec[k]++;
+            st.cdf_builds++;
+            st.rans_events++;
+            if (!rans_advance_lane0(sym, s_cdf)) s_err = 1;
+        }
+        __syncwarp();
+        return static_cast<uint8_t>(sym);
+    };
+
+    for (uint32_t t = 0; t < nw; ++t) {
+        // ── Warp-parallel streaming step_backbone ──
+        if (t == 0) {
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_x[d] = m.bos_embed_q10[d];
+            __syncwarp();
+        } else {
+            for (uint32_t k = 0; k < 4; ++k) {
+                const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_prev_w[k]) * D;
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[k * D + d] = emb[d];
+            }
+            __syncwarp();
+            warp_qlinear_row(m.chunk_proj, s_inp, s_x, s_xq, lane);
+        }
+
+        if (lane == 0) int_layernorm_row(s_x, m.ln1_g, m.ln1_b, s_ln, D);
+        __syncwarp();
+        warp_qlinear_row(m.in_proj, s_ln, s_xz, s_xq, lane);
+
+        // Warp-parallel conv1d + SiLU across ED channels
+        for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
+            int16_t* cb = conv_buf + ed * (DC - 1);
+            const int8_t* cw = m.conv_w_q + ed * DC;
+            int64_t acc = 0;
+            for (uint32_t tap = 0; tap < DC - 1; ++tap) {
+                acc += static_cast<int64_t>(cb[tap]) * static_cast<int64_t>(cw[tap]);
+            }
+            int16_t x_in = s_xz[ed];
+            acc += static_cast<int64_t>(x_in) * static_cast<int64_t>(cw[DC - 1]);
+            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
+            s_xs[ed] = lut_silu(xc, m.silu_lut);
+            s_zs[ed] = lut_silu(s_xz[ED + ed], m.silu_lut);
+            for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) cb[tap] = cb[tap + 1];
+            cb[DC - 2] = x_in;
+        }
+        __syncwarp();
+
+        warp_qlinear_row(m.x_proj, s_xs, s_deltaBC, s_xq, lane);
+        warp_qlinear_row(m.dt_proj, s_deltaBC, s_dt, s_xq, lane);
+
+        // Warp-parallel SSM step across ED channels
+        const int16_t* B_q10 = s_deltaBC + R;
+        const int16_t* C_q10 = s_deltaBC + R + N;
+        for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
+            int64_t dt_q14 = lut_softplus(s_dt[ed], m.softplus_lut);
+            int32_t* h_row = h_q16 + ed * N;
+            const int32_t* A_row = m.A_neg_q10 + ed * N;
+            int64_t x_val = static_cast<int64_t>(s_xs[ed]);
+            int64_t y_sum = 0;
+            for (uint32_t n = 0; n < N; ++n) {
+                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+                if (u_q12 < 0) u_q12 = 0;
+                if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
+                int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+                int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
+                int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
+                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
+                int32_t h_new = clamp_i32_sym(h_raw);
+                h_row[n] = h_new;
+                y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+            }
+            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(m.D_q10[ed]) * x_val, 10);
+            int16_t y_ssm = clamp_i16(yt);
+            s_gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(s_zs[ed]), Q_ACT));
+        }
+        __syncwarp();
+
+        warp_qlinear_row(m.out_proj, s_gated, s_h1, s_xq, lane);
+        if (lane == 0) int_layernorm_row(s_h1, m.ln2_g, m.ln2_b, s_ln, D);
+        __syncwarp();
+        warp_qlinear_row(m.ff1, s_ln, s_ffh, s_xq, lane);
+        for (uint32_t i = static_cast<uint32_t>(lane); i < 4 * D; i += 32U) s_ffh[i] = lut_gelu(s_ffh[i], m.gelu_lut);
+        __syncwarp();
+        warp_qlinear_row(m.ff2, s_ffh, s_h1, s_xq, lane);
+        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+            s_ln[d] = clamp_i16(static_cast<int64_t>(s_x[d]) + static_cast<int64_t>(s_h1[d]));
+        }
+        __syncwarp();
+        if (lane == 0) int_layernorm_row(s_ln, m.bnorm_g, m.bnorm_b, s_H, D);
+        __syncwarp();
+
+        // ── 3-Action Causal Routed Decode ──
+        uint8_t b0 = warp_decode_head(0);
+        if (s_err) break;
+        if (lane == 0) {
+            s_cur_w[0] = b0;
+            s_done_word = 0;
+        }
+        __syncwarp();
+
+        if (m.has_zero_head && s_cur_w[0] == 0) {
+            warp_qlinear_row(m.zero_fc1, s_H, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+            __syncwarp();
+            warp_qlinear_row(m.zero_fc2, s_h1, s_logits, s_xq, lane);
+            if (lane == 0) {
+                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                st.cdf_builds++;
+                st.rans_events++;
+                uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
+                uint32_t zf = (slot >= s_cdf2[1]) ? 1U : 0U;
+                if (!rans_advance_lane0(zf, s_cdf2)) s_err = 1;
+                else if (zf == 1) {
+                    s_cur_w[1] = s_cur_w[2] = s_cur_w[3] = 0;
+                    st.zero_hits++;
+                    s_done_word = 1;
+                } else {
+                    st.zero_misses++;
+                }
+            }
+            __syncwarp();
+            if (s_err) break;
+        }
+
+        if (!s_done_word) {
+            uint8_t b1 = warp_decode_head(1);
+            if (s_err) break;
+            if (lane == 0) s_cur_w[1] = b1;
+            __syncwarp();
+
+            if (m.has_low16_head) {
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                    s_inp[d] = s_H[d];
+                    s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[0]) * D + d];
+                    s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[1]) * D + d];
+                }
+                __syncwarp();
+                warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                __syncwarp();
+                warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
+                if (lane == 0) {
+                    int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                    st.cdf_builds++;
+                    st.rans_events++;
+                    uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
+                    uint32_t l16 = (slot >= s_cdf2[1]) ? 1U : 0U;
+                    if (!rans_advance_lane0(l16, s_cdf2)) s_err = 1;
+                    else if (l16 == 1) {
+                        s_cur_w[2] = s_cur_w[3] = 0;
+                        st.low16_hits++;
+                        s_done_word = 1;
+                    } else {
+                        st.low16_misses++;
+                    }
+                }
+                __syncwarp();
+                if (s_err) break;
+            }
+        }
+
+        if (!s_done_word && m.has_ent_gate) {
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                s_inp[d] = s_H[d];
+                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[0]) * D + d];
+                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[1]) * D + d];
+            }
+            __syncwarp();
+            warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+            __syncwarp();
+            warp_qlinear_row(m.gate_fc2, s_h1, s_logits, s_xq, lane);
+            if (lane == 0) {
+                if (static_cast<int32_t>(s_logits[0]) >= m.ent_gate_thresh_q8) {
+                    if (raw_pos + 2 > nrb) {
+                        s_err = 1;
+                    } else {
+                        s_cur_w[2] = raw_ptr[raw_pos++];
+                        s_cur_w[3] = raw_ptr[raw_pos++];
+                        st.raw_bypass_words++;
+                        st.raw_side_bytes += 2;
+                        s_done_word = 1;
+                    }
+                }
+            }
+            __syncwarp();
+            if (s_err) break;
+        }
+
+        if (!s_done_word) {
+            uint8_t b2 = warp_decode_head(2);
+            if (s_err) break;
+            if (lane == 0) s_cur_w[2] = b2;
+            __syncwarp();
+            uint8_t b3 = warp_decode_head(3);
+            if (s_err) break;
+            if (lane == 0) s_cur_w[3] = b3;
+            __syncwarp();
+        }
+
+        if (lane == 0) {
+            uint8_t* dst = out_base + static_cast<size_t>(t) * 4;
+            if (m.msb_first) {
+                dst[0] = s_cur_w[3]; dst[1] = s_cur_w[2]; dst[2] = s_cur_w[1]; dst[3] = s_cur_w[0];
+            } else {
+                dst[0] = s_cur_w[0]; dst[1] = s_cur_w[1]; dst[2] = s_cur_w[2]; dst[3] = s_cur_w[3];
+            }
+            for (int k = 0; k < 4; ++k) s_prev_w[k] = s_cur_w[k];
+        }
+        __syncwarp();
+    }
+
+    if (lane == 0) {
+        bool ok = (!s_err) && (raw_pos == nrb) && (ridx == nrw) && (state == RANS_L);
+        d_ok_flags[b] = ok ? 1 : 0;
+        d_stats[b] = st;
+    }
+}
+
+// ── Host Driver with CUDA Event Stage Profiling ──
+
+static void launch_qlinear(QLinearDev ql, const int16_t* d_X, int16_t* d_Out, uint32_t M) {
+    dim3 blk(16, 16);
+    dim3 grd((M + 15) / 16, (ql.out_dim + 15) / 16);
+    ker_qlinear_batch<<<grd, blk>>>(ql, d_X, d_Out, M);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+int main(int argc, char** argv) {
+    if (argc < 5) {
+        std::cerr << "Usage: int_hydra_gpu <encode|decode> <model.ihm> <in> <out> [--block-bytes N] [--profile]\n";
+        return 2;
+    }
+    std::string mode = argv[1];
+    std::string model_path = argv[2];
+    std::string in_path = argv[3];
+    std::string out_path = argv[4];
+    uint32_t block_bytes = 3840;
+    bool profile = false;
+
+    for (int i = 5; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--block-bytes" && i + 1 < argc) block_bytes = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--profile") profile = true;
+    }
+
+    try {
+        IntHydraModelHost m = load_ihm1_model(model_path);
+        DeviceModelOwner dmod(m);
+
+        std::ifstream fin(in_path, std::ios::binary | std::ios::ate);
+        if (!fin) throw std::runtime_error("Failed to open input: " + in_path);
+        size_t in_sz = static_cast<size_t>(fin.tellg());
+        fin.seekg(0);
+        std::vector<uint8_t> in_buf(in_sz);
+        if (in_sz > 0) fin.read(reinterpret_cast<char*>(in_buf.data()), in_sz);
+
+        cudaEvent_t ev0, ev1, ev2, ev3, ev4, ev5;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        CUDA_CHECK(cudaEventCreate(&ev2));
+        CUDA_CHECK(cudaEventCreate(&ev3));
+        CUDA_CHECK(cudaEventCreate(&ev4));
+        CUDA_CHECK(cudaEventCreate(&ev5));
+
+        if (mode == "encode") {
+            if (block_bytes == 0 || (block_bytes % m.K) != 0) throw std::runtime_error("Invalid block_bytes");
+            uint64_t orig_len = in_sz;
+            uint32_t tail_len = static_cast<uint32_t>(orig_len % m.K);
+            size_t body_len = orig_len - tail_len;
+            uint32_t n_blocks = static_cast<uint32_t>((body_len + block_bytes - 1) / block_bytes);
+
+            std::vector<uint32_t> blk_word_offs(n_blocks), blk_nwords(n_blocks);
+            uint32_t total_words = 0, max_nw = 0;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                size_t off = static_cast<size_t>(b) * block_bytes;
+                size_t blen = std::min<size_t>(block_bytes, body_len - off);
+                uint32_t nw = static_cast<uint32_t>(blen / m.K);
+                blk_word_offs[b] = total_words;
+                blk_nwords[b] = nw;
+                total_words += nw;
+                if (nw > max_nw) max_nw = nw;
+            }
+
+            std::vector<uint8_t> out_buf;
+            const uint8_t magic_ihb[4] = {'I', 'H', 'B', '1'};
+            out_buf.insert(out_buf.end(), magic_ihb, magic_ihb + 4);
+            append_le64(out_buf, m.model_hash);
+            append_le64(out_buf, orig_len);
+            append_le32(out_buf, block_bytes);
+            append_le32(out_buf, n_blocks);
+            append_le32(out_buf, tail_len);
+            if (tail_len > 0) out_buf.insert(out_buf.end(), in_buf.data() + body_len, in_buf.data() + orig_len);
+
+            BlockStats tot{};
+            float h2d_ms = 0, gemm_ms = 0, ssm_ms = 0, routed_ms = 0, d2h_ms = 0;
+
+            if (n_blocks > 0) {
+                const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank;
+                const uint32_t max_ev = max_nw * 6;
+                const uint32_t max_rw = max_nw * 4 + 16;
+                const uint32_t max_rb = max_nw * 2 + 4;
+
+                uint8_t *d_raw_in = nullptr, *d_words_m = nullptr, *d_raw_out = nullptr;
+                uint32_t *d_offs = nullptr, *d_nws = nullptr, *d_rans_out = nullptr, *d_rans_lens = nullptr, *d_raw_lens = nullptr;
+                int16_t *d_chunk_in = nullptr, *d_x_seq = nullptr, *d_ln1 = nullptr, *d_xz = nullptr;
+                int16_t *d_xs = nullptr, *d_zs = nullptr, *d_dbc = nullptr, *d_delta = nullptr, *d_dt = nullptr;
+                int16_t *d_gated = nullptr, *d_mout = nullptr, *d_ln2 = nullptr, *d_ffh = nullptr, *d_ffout = nullptr, *d_H = nullptr;
+                RansEvent* d_evs = nullptr;
+                BlockStats* d_st = nullptr;
+
+                CUDA_CHECK(cudaMalloc(&d_raw_in, body_len));
+                CUDA_CHECK(cudaMalloc(&d_words_m, static_cast<size_t>(total_words) * 4));
+                CUDA_CHECK(cudaMalloc(&d_offs, n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_nws, n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_chunk_in, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_x_seq, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ln1, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_xz, static_cast<size_t>(total_words) * 2 * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_xs, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_zs, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_dbc, static_cast<size_t>(total_words) * (R + 2 * N) * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_delta, static_cast<size_t>(total_words) * R * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_dt, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_gated, static_cast<size_t>(total_words) * ED * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_mout, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ln2, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ffh, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ffout, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(total_words) * D * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_evs, static_cast<size_t>(n_blocks) * max_ev * sizeof(RansEvent)));
+                CUDA_CHECK(cudaMalloc(&d_rans_out, static_cast<size_t>(n_blocks) * max_rw * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rans_lens, n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_raw_out, static_cast<size_t>(n_blocks) * max_rb));
+                CUDA_CHECK(cudaMalloc(&d_raw_lens, n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_st, n_blocks * sizeof(BlockStats)));
+
+                CUDA_CHECK(cudaMemset(d_chunk_in, 0, static_cast<size_t>(total_words) * 4 * D * sizeof(int16_t)));
+
+                CUDA_CHECK(cudaEventRecord(ev0));
+                CUDA_CHECK(cudaMemcpy(d_raw_in, in_buf.data(), body_len, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_offs, blk_word_offs.data(), n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_nws, blk_nwords.data(), n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaEventRecord(ev1));
+
+                // Stage 1: Bulk parallel projections & conv1d before SSM
+                ker_prepare_words_and_embeds<<<dim3(n_blocks, (max_nw + 127) / 128), 128>>>(
+                    dmod.d, d_raw_in, d_offs, d_nws, n_blocks, d_words_m, d_chunk_in
+                );
+                launch_qlinear(dmod.d.chunk_proj, d_chunk_in, d_x_seq, total_words);
+                ker_insert_bos<<<n_blocks, D>>>(dmod.d.bos_embed_q10, d_offs, n_blocks, D, d_x_seq);
+                ker_layernorm_batch<<<(total_words + 127) / 128, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, total_words, D);
+                launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, total_words);
+                ker_conv1d_silu_prefill<<<dim3(n_blocks, max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, n_blocks, d_xs, d_zs);
+                launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, total_words);
+                ker_extract_delta<<<(total_words * R + 255) / 256, 256>>>(d_dbc, d_delta, total_words, R, R + 2 * N);
+                launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, total_words);
+                CUDA_CHECK(cudaEventRecord(ev2));
+
+                // Stage 2: Sequential-in-t fixed-point SSM scan (parallel across n_blocks x ED)
+                ker_ssm_scan_blocks<<<n_blocks, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, n_blocks, d_gated);
+                CUDA_CHECK(cudaEventRecord(ev3));
+
+                // Stage 3: Post-SSM bulk GEMMs + Routed warp-parallel heads/CDF/rANS
+                launch_qlinear(dmod.d.out_proj, d_gated, d_mout, total_words);
+                ker_layernorm_batch<<<(total_words + 127) / 128, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, total_words, D);
+                launch_qlinear(dmod.d.ff1, d_ln2, d_ffh, total_words);
+                size_t ffh_n = static_cast<size_t>(total_words) * 4 * D;
+                ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
+                launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, total_words);
+                ker_residual_bnorm<<<(total_words + 127) / 128, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, total_words, D);
+
+                ker_routed_encode_warp<<<n_blocks, 32>>>(
+                    dmod.d, d_H, d_words_m, d_offs, d_nws, n_blocks,
+                    max_ev, max_rw, max_rb, d_evs, d_rans_out, d_rans_lens, d_raw_out, d_raw_lens, d_st
+                );
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaEventRecord(ev4));
+
+                std::vector<uint32_t> h_rans_lens(n_blocks), h_raw_lens(n_blocks);
+                std::vector<uint32_t> h_rans_out(static_cast<size_t>(n_blocks) * max_rw);
+                std::vector<uint8_t> h_raw_out(static_cast<size_t>(n_blocks) * max_rb);
+                std::vector<BlockStats> h_st(n_blocks);
+
+                CUDA_CHECK(cudaMemcpy(h_rans_lens.data(), d_rans_lens, n_blocks * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_raw_lens.data(), d_raw_lens, n_blocks * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_rans_out.data(), d_rans_out, h_rans_out.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_raw_out.data(), d_raw_out, h_raw_out.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, n_blocks * sizeof(BlockStats), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaEventRecord(ev5));
+                CUDA_CHECK(cudaEventSynchronize(ev5));
+
+                CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
+                CUDA_CHECK(cudaEventElapsedTime(&gemm_ms, ev1, ev2));
+                CUDA_CHECK(cudaEventElapsedTime(&ssm_ms, ev2, ev3));
+                CUDA_CHECK(cudaEventElapsedTime(&routed_ms, ev3, ev4));
+                CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev4, ev5));
+
+                for (uint32_t b = 0; b < n_blocks; ++b) {
+                    uint32_t nrw = h_rans_lens[b];
+                    uint32_t nrb = h_raw_lens[b];
+                    append_le32(out_buf, blk_nwords[b]);
+                    append_le32(out_buf, nrw);
+                    append_le32(out_buf, nrb);
+                    const uint32_t* rw = h_rans_out.data() + static_cast<size_t>(b) * max_rw;
+                    for (uint32_t i = 0; i < nrw; ++i) append_le32(out_buf, rw[i]);
+                    const uint8_t* rb = h_raw_out.data() + static_cast<size_t>(b) * max_rb;
+                    if (nrb > 0) out_buf.insert(out_buf.end(), rb, rb + nrb);
+                    tot.add(h_st[b]);
+                }
+
+                cudaFree(d_raw_in); cudaFree(d_words_m); cudaFree(d_offs); cudaFree(d_nws);
+                cudaFree(d_chunk_in); cudaFree(d_x_seq); cudaFree(d_ln1); cudaFree(d_xz);
+                cudaFree(d_xs); cudaFree(d_zs); cudaFree(d_dbc); cudaFree(d_delta); cudaFree(d_dt);
+                cudaFree(d_gated); cudaFree(d_mout); cudaFree(d_ln2); cudaFree(d_ffh); cudaFree(d_ffout);
+                cudaFree(d_H); cudaFree(d_evs); cudaFree(d_rans_out); cudaFree(d_rans_lens);
+                cudaFree(d_raw_out); cudaFree(d_raw_lens); cudaFree(d_st);
+            }
+
+            std::ofstream fout(out_path, std::ios::binary);
+            if (!fout) throw std::runtime_error("Failed to open output: " + out_path);
+            fout.write(reinterpret_cast<const char*>(out_buf.data()), out_buf.size());
+
+            double total_ms = static_cast<double>(h2d_ms + gemm_ms + ssm_ms + routed_ms + d2h_ms);
+            print_json_metrics("gpu-encode", orig_len, out_buf.size(), m.model_file_bytes, total_ms, block_bytes, 1, tot);
+            if (profile) {
+                std::fprintf(stderr,
+                    "{\"profile\":\"gpu-encode\",\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,\"ssm_scan_ms\":%.3f,"
+                    "\"post_ssm_and_routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,\"total_ms\":%.3f}\n",
+                    h2d_ms, gemm_ms, ssm_ms, routed_ms, d2h_ms, total_ms);
+            }
+            return 0;
+        } else if (mode == "decode") {
+            DecodedContainerHeader h = parse_ihb1_container(m, in_buf);
+            std::vector<uint8_t> out_buf(h.orig_len);
+            if (h.tail_len > 0) std::memcpy(out_buf.data() + (h.orig_len - h.tail_len), h.tail.data(), h.tail_len);
+
+            BlockStats tot{};
+            float h2d_ms = 0, dec_ms = 0, d2h_ms = 0;
+
+            if (h.n_blocks > 0) {
+                std::vector<uint32_t> blk_word_offs(h.n_blocks), blk_nwords(h.n_blocks);
+                std::vector<uint32_t> rans_offs(h.n_blocks), rans_lens(h.n_blocks);
+                std::vector<uint32_t> raw_offs(h.n_blocks), raw_lens(h.n_blocks);
+                std::vector<uint32_t> flat_rans;
+                std::vector<uint8_t> flat_raw;
+                uint32_t total_words = 0;
+
+                for (uint32_t b = 0; b < h.n_blocks; ++b) {
+                    blk_word_offs[b] = total_words;
+                    blk_nwords[b] = h.blocks[b].n_words;
+                    total_words += h.blocks[b].n_words;
+                    rans_offs[b] = static_cast<uint32_t>(flat_rans.size());
+                    rans_lens[b] = static_cast<uint32_t>(h.blocks[b].rans_words.size());
+                    flat_rans.insert(flat_rans.end(), h.blocks[b].rans_words.begin(), h.blocks[b].rans_words.end());
+                    raw_offs[b] = static_cast<uint32_t>(flat_raw.size());
+                    raw_lens[b] = static_cast<uint32_t>(h.blocks[b].raw_bytes.size());
+                    flat_raw.insert(flat_raw.end(), h.blocks[b].raw_bytes.begin(), h.blocks[b].raw_bytes.end());
+                }
+
+                uint32_t *d_wo = nullptr, *d_nw = nullptr, *d_ri = nullptr, *d_ro = nullptr, *d_rl = nullptr;
+                uint32_t *d_rawo = nullptr, *d_rawl = nullptr;
+                uint8_t *d_rawi = nullptr, *d_out = nullptr;
+                int16_t* d_conv_st = nullptr;
+                int32_t* d_ssm_st = nullptr;
+                int* d_ok = nullptr;
+                BlockStats* d_st = nullptr;
+
+                CUDA_CHECK(cudaMalloc(&d_wo, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_nw, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_ri, std::max<size_t>(1, flat_rans.size()) * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_ro, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rl, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rawi, std::max<size_t>(1, flat_raw.size())));
+                CUDA_CHECK(cudaMalloc(&d_rawo, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rawl, h.n_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(h.n_blocks) * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(h.n_blocks) * m.d_inner * m.d_state * sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(total_words) * 4));
+                CUDA_CHECK(cudaMalloc(&d_ok, h.n_blocks * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_st, h.n_blocks * sizeof(BlockStats)));
+
+                CUDA_CHECK(cudaEventRecord(ev0));
+                CUDA_CHECK(cudaMemcpy(d_wo, blk_word_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_nw, blk_nwords.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                if (!flat_rans.empty()) CUDA_CHECK(cudaMemcpy(d_ri, flat_rans.data(), flat_rans.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_ro, rans_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_rl, rans_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                if (!flat_raw.empty()) CUDA_CHECK(cudaMemcpy(d_rawi, flat_raw.data(), flat_raw.size(), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_rawo, raw_offs.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_rawl, raw_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaEventRecord(ev1));
+
+                ker_routed_decode_warp<<<h.n_blocks, 32>>>(
+                    dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                    h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                );
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaEventRecord(ev2));
+
+                std::vector<int> h_ok(h.n_blocks, 0);
+                std::vector<BlockStats> h_st(h.n_blocks);
+                CUDA_CHECK(cudaMemcpy(out_buf.data(), d_out, static_cast<size_t>(total_words) * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ok.data(), d_ok, h.n_blocks * sizeof(int), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, h.n_blocks * sizeof(BlockStats), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaEventRecord(ev3));
+                CUDA_CHECK(cudaEventSynchronize(ev3));
+
+                CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev0, ev1));
+                CUDA_CHECK(cudaEventElapsedTime(&dec_ms, ev1, ev2));
+                CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev2, ev3));
+
+                for (uint32_t b = 0; b < h.n_blocks; ++b) {
+                    if (!h_ok[b]) throw std::runtime_error("GPU decode failed or state/cursor mismatch in block " + std::to_string(b));
+                    tot.add(h_st[b]);
+                }
+
+                cudaFree(d_wo); cudaFree(d_nw); cudaFree(d_ri); cudaFree(d_ro); cudaFree(d_rl);
+                cudaFree(d_rawi); cudaFree(d_rawo); cudaFree(d_rawl); cudaFree(d_conv_st);
+                cudaFree(d_ssm_st); cudaFree(d_out); cudaFree(d_ok); cudaFree(d_st);
+            }
+
+            std::ofstream fout(out_path, std::ios::binary);
+            if (!fout) throw std::runtime_error("Failed to open output: " + out_path);
+            if (!out_buf.empty()) fout.write(reinterpret_cast<const char*>(out_buf.data()), out_buf.size());
+
+            double total_ms = static_cast<double>(h2d_ms + dec_ms + d2h_ms);
+            print_json_metrics("gpu-decode", h.orig_len, in_buf.size(), m.model_file_bytes, total_ms, h.block_bytes, 1, tot);
+            if (profile) {
+                std::fprintf(stderr,
+                    "{\"profile\":\"gpu-decode\",\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"total_ms\":%.3f}\n",
+                    h2d_ms, dec_ms, d2h_ms, total_ms);
+            }
+            return 0;
+        } else {
+            throw std::runtime_error("Unknown mode: " + mode);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "ERROR: " << e.what() << "\n";
+        return 1;
+    }
+}
