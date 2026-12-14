@@ -335,44 +335,106 @@ __device__ static inline uint32_t warp_find_symbol256(
     return *s_found;
 }
 
+__device__ static inline int64_t warp_sum_i64(int64_t val) {
+    long long v = static_cast<long long>(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFU, v, off);
+    }
+    return static_cast<int64_t>(__shfl_sync(0xFFFFFFFFU, v, 0));
+}
+
+// Warp-parallel exact integer LayerNorm (0-byte stack frame; bit-identical to ih::int_layernorm_row!)
+__device__ static inline void warp_layernorm_row(
+    const int16_t* x,
+    const int16_t* g,
+    const int16_t* b,
+    int16_t* out,
+    uint32_t D,
+    int lane
+) {
+    int log2_d = 0;
+    while ((1U << log2_d) < D) ++log2_d;
+
+    int64_t lsum = 0;
+    for (uint32_t i = static_cast<uint32_t>(lane); i < D; i += 32U) {
+        lsum += static_cast<int64_t>(x[i]);
+    }
+    int64_t sum_x = warp_sum_i64(lsum);
+    int64_t mean = q_shift_round(sum_x, log2_d);
+
+    int64_t lvar = 0;
+    for (uint32_t i = static_cast<uint32_t>(lane); i < D; i += 32U) {
+        int64_t di = static_cast<int64_t>(x[i]) - mean;
+        lvar += di * di;
+    }
+    int64_t var_sum = warp_sum_i64(lvar);
+    int64_t var = var_sum >> log2_d;
+
+    long long std_ll = 0;
+    if (lane == 0) {
+        int64_t s = static_cast<int64_t>(isqrt_u64(static_cast<uint64_t>(var + LN_EPS_Q20)));
+        if (s < 1) s = 1;
+        std_ll = static_cast<long long>(s);
+    }
+    int64_t std_v = static_cast<int64_t>(__shfl_sync(0xFFFFFFFFU, std_ll, 0));
+
+    for (uint32_t i = static_cast<uint32_t>(lane); i < D; i += 32U) {
+        int64_t di = static_cast<int64_t>(x[i]) - mean;
+        int64_t z = (di * (1LL << Q_ACT)) / std_v;
+        int64_t val = q_shift_round(z * static_cast<int64_t>(__ldg(g + i)), Q_ACT)
+                    + static_cast<int64_t>(__ldg(b + i));
+        out[i] = clamp_i16(val);
+    }
+    __syncwarp();
+}
+
 // ── PREFILL ENCODE KERNELS (Parallel across ALL blocks x timesteps!) ──
 
-// 1. Convert raw bytes into model-order words [total_words, 4] and prepare chunk_proj inputs for t > 0
+// 1. Coalesced word-order transform + shifted embedding gather (grid=(n_blocks, max_nw), block=D; zero cudaMemset!)
 __global__ void ker_prepare_words_and_embeds(
     IntHydraModelDev m,
-    const uint8_t* raw_in,
-    const uint32_t* blk_word_offs,
-    const uint32_t* blk_nwords,
+    const uint8_t* __restrict__ raw_in,
+    const uint32_t* __restrict__ blk_word_offs,
+    const uint32_t* __restrict__ blk_nwords,
     uint32_t n_blocks,
-    uint8_t* words_m_out,   // [total_words * 4]
-    int16_t* chunk_in_out   // [total_words * 4 * D] (slot t holds embeds of word t-1 for t>0)
+    uint8_t* __restrict__ words_m_out,
+    int16_t* __restrict__ chunk_in_out
 ) {
     uint32_t b = blockIdx.x;
-    if (b >= n_blocks) return;
+    uint32_t t = blockIdx.y;
+    uint32_t d = threadIdx.x;
+    if (b >= n_blocks || d >= m.d_model) return;
     uint32_t nw = blk_nwords[b];
-    uint32_t t = blockIdx.y * blockDim.x + threadIdx.x;
     if (t >= nw) return;
 
     uint32_t widx = blk_word_offs[b] + t;
     const uint8_t* src = raw_in + static_cast<size_t>(widx) * 4;
-    uint8_t* dst = words_m_out + static_cast<size_t>(widx) * 4;
-    uint8_t w[4];
+    uint8_t w0, w1, w2, w3;
     if (m.msb_first) {
-        w[0] = src[3]; w[1] = src[2]; w[2] = src[1]; w[3] = src[0];
+        w0 = src[3]; w1 = src[2]; w2 = src[1]; w3 = src[0];
     } else {
-        w[0] = src[0]; w[1] = src[1]; w[2] = src[2]; w[3] = src[3];
+        w0 = src[0]; w1 = src[1]; w2 = src[2]; w3 = src[3];
     }
-    dst[0] = w[0]; dst[1] = w[1]; dst[2] = w[2]; dst[3] = w[3];
+    if (d == 0) {
+        uint8_t* dst = words_m_out + static_cast<size_t>(widx) * 4;
+        dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+    }
 
-    // If t + 1 < nw, this word is the shifted backbone input for position (widx + 1)
+    const uint32_t D = m.d_model;
+    if (t == 0) {
+        int16_t* c0 = chunk_in_out + static_cast<size_t>(widx) * (4 * D);
+        c0[0 * D + d] = 0;
+        c0[1 * D + d] = 0;
+        c0[2 * D + d] = 0;
+        c0[3 * D + d] = 0;
+    }
     if (t + 1 < nw) {
-        int16_t* cdst = chunk_in_out + static_cast<size_t>(widx + 1) * (4 * m.d_model);
-        for (uint32_t k = 0; k < 4; ++k) {
-            const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(w[k]) * m.d_model;
-            for (uint32_t d = 0; d < m.d_model; ++d) {
-                cdst[k * m.d_model + d] = emb[d];
-            }
-        }
+        int16_t* cdst = chunk_in_out + static_cast<size_t>(widx + 1) * (4 * D);
+        cdst[0 * D + d] = __ldg(m.byte_embed_q10 + static_cast<size_t>(w0) * D + d);
+        cdst[1 * D + d] = __ldg(m.byte_embed_q10 + static_cast<size_t>(w1) * D + d);
+        cdst[2 * D + d] = __ldg(m.byte_embed_q10 + static_cast<size_t>(w2) * D + d);
+        cdst[3 * D + d] = __ldg(m.byte_embed_q10 + static_cast<size_t>(w3) * D + d);
     }
 }
 
@@ -535,18 +597,19 @@ __global__ void ker_insert_bos(
     x_seq[static_cast<size_t>(blk_word_offs[b]) * D + d] = bos_embed[d];
 }
 
-// 3. Parallel Integer LayerNorm across M rows (1 thread per row -> exact canonical reduction)
+// 3. Coalesced Warp-Per-Row Integer LayerNorm across M rows (4 warps/block, 0-byte stack frame!)
 __global__ void ker_layernorm_batch(
-    const int16_t* X,
-    const int16_t* g,
-    const int16_t* b,
-    int16_t* Out,
+    const int16_t* __restrict__ X,
+    const int16_t* __restrict__ g,
+    const int16_t* __restrict__ b,
+    int16_t* __restrict__ Out,
     uint32_t M,
     uint32_t D
 ) {
-    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    int lane = static_cast<int>(threadIdx.x & 31U);
     if (row >= M) return;
-    int_layernorm_row(X + static_cast<size_t>(row) * D, g, b, Out + static_cast<size_t>(row) * D, D);
+    warp_layernorm_row(X + static_cast<size_t>(row) * D, g, b, Out + static_cast<size_t>(row) * D, D, lane);
 }
 
 // 4. Parallel Causal Conv1D + SiLU across (block, t, ed)
@@ -599,33 +662,38 @@ __global__ void ker_extract_delta(
 }
 
 // 5. Sequential-in-t, Massively-Parallel-in-(block, ed) Fixed-Point SSM Recurrence
-//    1 thread per (block, ed) keeping per-channel h[N] in thread-local state.
-__global__ void ker_ssm_scan_blocks(
+//    Fast-path template for N==16 keeps all 16 int32 states purely in registers (0-byte stack frame!).
+template <uint32_t FIXED_N>
+__global__ void ker_ssm_scan_blocks_tpl(
     IntHydraModelDev m,
-    const int16_t* xs_seq,
-    const int16_t* zs_seq,
-    const int16_t* deltaBC_seq,
-    const int16_t* dt_pre_seq,
-    const uint32_t* blk_word_offs,
-    const uint32_t* blk_nwords,
+    const int16_t* __restrict__ xs_seq,
+    const int16_t* __restrict__ zs_seq,
+    const int16_t* __restrict__ deltaBC_seq,
+    const int16_t* __restrict__ dt_pre_seq,
+    const uint32_t* __restrict__ blk_word_offs,
+    const uint32_t* __restrict__ blk_nwords,
     uint32_t n_blocks,
-    int16_t* gated_seq
+    int16_t* __restrict__ gated_seq
 ) {
     uint32_t b = blockIdx.x;
     uint32_t ed = threadIdx.x;
     if (b >= n_blocks || ed >= m.d_inner) return;
 
-    const uint32_t N = m.d_state;
+    const uint32_t N = (FIXED_N > 0U) ? FIXED_N : m.d_state;
     const uint32_t R = m.dt_rank;
     const uint32_t dbc_stride = R + 2 * N;
     const uint32_t base_w = blk_word_offs[b];
     const uint32_t nw = blk_nwords[b];
 
-    int32_t h_reg[64];
-    for (uint32_t n = 0; n < N; ++n) h_reg[n] = 0;
+    constexpr uint32_t ARR_N = (FIXED_N > 0U) ? FIXED_N : 64U;
+    int32_t h_reg[ARR_N];
+    #pragma unroll
+    for (uint32_t n = 0; n < ARR_N; ++n) {
+        if (FIXED_N > 0U || n < N) h_reg[n] = 0;
+    }
 
     const int32_t* A_row = m.A_neg_q10 + static_cast<size_t>(ed) * N;
-    const int64_t D_val = static_cast<int64_t>(m.D_q10[ed]);
+    const int64_t D_val = static_cast<int64_t>(__ldg(m.D_q10 + ed));
 
     for (uint32_t t = 0; t < nw; ++t) {
         uint32_t widx = base_w + t;
@@ -636,11 +704,13 @@ __global__ void ker_ssm_scan_blocks(
         const int16_t* C_q10 = B_q10 + N;
 
         int64_t y_sum = 0;
-        for (uint32_t n = 0; n < N; ++n) {
-            int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+        #pragma unroll
+        for (uint32_t n = 0; n < ARR_N; ++n) {
+            if (FIXED_N == 0U && n >= N) break;
+            int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(__ldg(A_row + n)), 12);
             if (u_q12 < 0) u_q12 = 0;
             if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-            int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+            int64_t dA_q16 = static_cast<int64_t>(__ldg(m.exp_neg_lut + u_q12));
             int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
             int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
             int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_reg[n]), 16) + dBx_q16;
@@ -660,24 +730,30 @@ __global__ void ker_gelu_inplace(int16_t* X, const int16_t* gelu_lut, size_t n) 
     if (i < n) X[i] = lut_gelu(X[i], gelu_lut);
 }
 
+// Coalesced Warp-Per-Row Residual + LayerNorm (4 warps/block, 0-byte stack frame!)
 __global__ void ker_residual_bnorm(
-    const int16_t* x_seq,
-    const int16_t* ff_out,
-    const int16_t* g,
-    const int16_t* b,
-    int16_t* H_all,
+    const int16_t* __restrict__ x_seq,
+    const int16_t* __restrict__ ff_out,
+    const int16_t* __restrict__ g,
+    const int16_t* __restrict__ b,
+    int16_t* __restrict__ H_all,
     uint32_t M,
     uint32_t D
 ) {
-    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ int16_t s_tmp[4][256];
+    uint32_t wid = threadIdx.x >> 5;
+    int lane = static_cast<int>(threadIdx.x & 31U);
+    uint32_t row = (blockIdx.x << 2) + wid;
     if (row >= M) return;
-    int16_t tmp[256];
+
     const int16_t* xr = x_seq + static_cast<size_t>(row) * D;
     const int16_t* fr = ff_out + static_cast<size_t>(row) * D;
-    for (uint32_t d = 0; d < D; ++d) {
+    int16_t* tmp = s_tmp[wid];
+    for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
         tmp[d] = clamp_i16(static_cast<int64_t>(xr[d]) + static_cast<int64_t>(fr[d]));
     }
-    int_layernorm_row(tmp, g, b, H_all + static_cast<size_t>(row) * D, D);
+    __syncwarp();
+    warp_layernorm_row(tmp, g, b, H_all + static_cast<size_t>(row) * D, D, lane);
 }
 
 // Compact 32-byte per-word output of parallel routed head evaluation (zero inter-warp contention)
@@ -774,7 +850,7 @@ __global__ void ker_routed_eval_words(
             __syncwarp();
             warp_qlinear_row(m.zero_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
-                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
                 rec.cdf_cnt++;
                 uint32_t is_z = (w[1] == 0 && w[2] == 0 && w[3] == 0) ? 1U : 0U;
                 rec.ev[rec.n_ev++] = {static_cast<uint16_t>(s_cdf2[is_z]),
@@ -818,7 +894,7 @@ __global__ void ker_routed_eval_words(
             __syncwarp();
             warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
-                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
                 rec.cdf_cnt++;
                 uint32_t is_l16 = (w[2] == 0 && w[3] == 0) ? 1U : 0U;
                 rec.ev[rec.n_ev++] = {static_cast<uint16_t>(s_cdf2[is_l16]),
@@ -958,7 +1034,8 @@ __global__ void ker_pack_rans_blocks(
 }
 
 // ── STREAMING DECODE KERNEL (1 warp per independent block, parallel across N_blocks!) ──
-
+// Templated on <MAX_D, MAX_ED>: <64, 128> uses ~4.2 KB SMEM (~15 warps/SM on T4), <256, 256> handles wider models.
+template <uint32_t MAX_D, uint32_t MAX_ED>
 __global__ void ker_routed_decode_warp(
     IntHydraModelDev m,
     const uint64_t* blk_word_offs,
@@ -970,8 +1047,8 @@ __global__ void ker_routed_decode_warp(
     const uint64_t* d_raw_offs,
     const uint32_t* d_raw_lens,
     uint32_t n_blocks,
-    int16_t* d_conv_state, // [n_blocks * ED * (d_conv - 1)]
-    int32_t* d_ssm_state,  // [n_blocks * ED * N]
+    int16_t* d_conv_state, // [n_blocks * (d_conv - 1) * ED]
+    int32_t* d_ssm_state,  // [n_blocks * N * ED]
     uint8_t* d_out_raw,
     int* d_ok_flags,
     BlockStats* d_stats
@@ -980,15 +1057,14 @@ __global__ void ker_routed_decode_warp(
     if (b >= n_blocks) return;
     int lane = threadIdx.x;
 
-    // Union-compressed shared memory (~7.5 KB vs 13.4 KB -> ~2x SM occupancy on T4!)
-    __shared__ int16_t s_x[256];
-    __shared__ int16_t s_H[256];
-    __shared__ int16_t s_ln[256];
-    __shared__ int16_t s_h1[256];
+    __shared__ int16_t s_x[MAX_D];
+    __shared__ int16_t s_H[MAX_D];
+    __shared__ int16_t s_ln[MAX_D];
+    __shared__ int16_t s_h1[MAX_D];
     __shared__ union {
         struct {
-            int16_t inp[1024]; // also aliased as s_ffh[1024] during FF1->GELU->FF2
-            alignas(4) int8_t xq[1024];
+            int16_t inp[4 * MAX_D]; // also aliased as s_ffh[4*MAX_D] during FF1->GELU->FF2
+            alignas(4) int8_t xq[4 * MAX_D];
         } lin;
         struct {
             uint32_t w[256];
@@ -998,14 +1074,14 @@ __global__ void ker_routed_decode_warp(
     } u_big;
     __shared__ union {
         struct {
-            int16_t xs[256];
-            int16_t zs[256];
+            int16_t xs[MAX_ED];
+            int16_t zs[MAX_ED];
             union {
-                int16_t xz[512];
+                int16_t xz[2 * MAX_ED];
                 struct {
                     int16_t deltaBC[128];
-                    int16_t dt[256];
-                    int16_t gated[256];
+                    int16_t dt[MAX_ED];
+                    int16_t gated[MAX_ED];
                 } ssm;
             } sub;
         } mamba;
@@ -1084,7 +1160,7 @@ __global__ void ker_routed_decode_warp(
         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[d] = s_H[d];
         for (int j = 0; j < k; ++j) {
             const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[j]) * D;
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = emb[d];
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = __ldg(emb + d);
         }
         __syncwarp();
         warp_qlinear_row(m.head_fc1[k], s_inp, s_h1, s_xq, lane);
@@ -1108,19 +1184,18 @@ __global__ void ker_routed_decode_warp(
     for (uint32_t t = 0; t < nw; ++t) {
         // ── Warp-parallel streaming step_backbone ──
         if (t == 0) {
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_x[d] = m.bos_embed_q10[d];
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_x[d] = __ldg(m.bos_embed_q10 + d);
             __syncwarp();
         } else {
             for (uint32_t k = 0; k < 4; ++k) {
                 const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_prev_w[k]) * D;
-                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[k * D + d] = emb[d];
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[k * D + d] = __ldg(emb + d);
             }
             __syncwarp();
             warp_qlinear_row(m.chunk_proj, s_inp, s_x, s_xq, lane);
         }
 
-        if (lane == 0) int_layernorm_row(s_x, m.ln1_g, m.ln1_b, s_ln, D);
-        __syncwarp();
+        warp_layernorm_row(s_x, m.ln1_g, m.ln1_b, s_ln, D, lane);
         warp_qlinear_row(m.in_proj, s_ln, s_xz, s_xq, lane);
 
         // Warp-parallel conv1d + SiLU across ED channels (coalesced [tap * ED + ed] state!)
@@ -1170,8 +1245,7 @@ __global__ void ker_routed_decode_warp(
         __syncwarp();
 
         warp_qlinear_row(m.out_proj, s_gated, s_h1, s_xq, lane);
-        if (lane == 0) int_layernorm_row(s_h1, m.ln2_g, m.ln2_b, s_ln, D);
-        __syncwarp();
+        warp_layernorm_row(s_h1, m.ln2_g, m.ln2_b, s_ln, D, lane);
         warp_qlinear_row(m.ff1, s_ln, s_ffh, s_xq, lane);
         for (uint32_t i = static_cast<uint32_t>(lane); i < 4 * D; i += 32U) s_ffh[i] = lut_gelu(s_ffh[i], m.gelu_lut);
         __syncwarp();
@@ -1180,8 +1254,7 @@ __global__ void ker_routed_decode_warp(
             s_ln[d] = clamp_i16(static_cast<int64_t>(s_x[d]) + static_cast<int64_t>(s_h1[d]));
         }
         __syncwarp();
-        if (lane == 0) int_layernorm_row(s_ln, m.bnorm_g, m.bnorm_b, s_H, D);
-        __syncwarp();
+        warp_layernorm_row(s_ln, m.bnorm_g, m.bnorm_b, s_H, D, lane);
 
         // ── 3-Action Causal Routed Decode ──
         uint8_t b0 = warp_decode_head(0);
@@ -1198,7 +1271,7 @@ __global__ void ker_routed_decode_warp(
             __syncwarp();
             warp_qlinear_row(m.zero_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
-                int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
                 st.cdf_builds++;
                 st.rans_events++;
                 uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
@@ -1222,19 +1295,24 @@ __global__ void ker_routed_decode_warp(
             if (lane == 0) s_cur_w[1] = b1;
             __syncwarp();
 
-            if (m.has_low16_head) {
+            if (m.has_low16_head || m.has_ent_gate) {
+                const int16_t* e0 = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[0]) * D;
+                const int16_t* e1 = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[1]) * D;
                 for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
                     s_inp[d] = s_H[d];
-                    s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[0]) * D + d];
-                    s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[1]) * D + d];
+                    s_inp[D + d] = __ldg(e0 + d);
+                    s_inp[2 * D + d] = __ldg(e1 + d);
                 }
                 __syncwarp();
+            }
+
+            if (m.has_low16_head) {
                 warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
                 for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
                 __syncwarp();
                 warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
                 if (lane == 0) {
-                    int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
+                    int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
                     st.cdf_builds++;
                     st.rans_events++;
                     uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
@@ -1254,12 +1332,6 @@ __global__ void ker_routed_decode_warp(
         }
 
         if (!s_done_word && m.has_ent_gate) {
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
-                s_inp[d] = s_H[d];
-                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[0]) * D + d];
-                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(s_cur_w[1]) * D + d];
-            }
-            __syncwarp();
             warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
             for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
             __syncwarp();
@@ -1453,20 +1525,18 @@ int main(int argc, char** argv) {
                     }
                     size_t wave_bytes = static_cast<size_t>(wave_words) * 4;
 
-                    CUDA_CHECK(cudaMemset(d_chunk_in, 0, static_cast<size_t>(wave_words) * 4 * D * sizeof(int16_t)));
-
                     CUDA_CHECK(cudaEventRecord(ev0));
                     CUDA_CHECK(cudaMemcpy(d_raw_in, in_buf.data() + wave_off_bytes, wave_bytes, cudaMemcpyHostToDevice));
                     CUDA_CHECK(cudaMemcpy(d_offs, blk_word_offs.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
                     CUDA_CHECK(cudaMemcpy(d_nws, blk_nwords.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
                     CUDA_CHECK(cudaEventRecord(ev1));
 
-                    ker_prepare_words_and_embeds<<<dim3(nb, (wave_max_nw + 127) / 128), 128>>>(
+                    ker_prepare_words_and_embeds<<<dim3(nb, wave_max_nw), D>>>(
                         dmod.d, d_raw_in, d_offs, d_nws, nb, d_words_m, d_chunk_in
                     );
                     launch_qlinear(dmod.d.chunk_proj, d_chunk_in, d_x_seq, wave_words);
                     ker_insert_bos<<<nb, D>>>(dmod.d.bos_embed_q10, d_offs, nb, D, d_x_seq);
-                    ker_layernorm_batch<<<(wave_words + 127) / 128, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, wave_words, D);
+                    ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, wave_words, D);
                     launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, wave_words);
                     ker_conv1d_silu_prefill<<<dim3(nb, wave_max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, nb, d_xs, d_zs);
                     launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, wave_words);
@@ -1474,16 +1544,20 @@ int main(int argc, char** argv) {
                     launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, wave_words);
                     CUDA_CHECK(cudaEventRecord(ev2));
 
-                    ker_ssm_scan_blocks<<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
+                    if (N == 16U) {
+                        ker_ssm_scan_blocks_tpl<16U><<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
+                    } else {
+                        ker_ssm_scan_blocks_tpl<0U><<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
+                    }
                     CUDA_CHECK(cudaEventRecord(ev3));
 
                     launch_qlinear(dmod.d.out_proj, d_gated, d_mout, wave_words);
-                    ker_layernorm_batch<<<(wave_words + 127) / 128, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, wave_words, D);
+                    ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, wave_words, D);
                     launch_qlinear(dmod.d.ff1, d_ln2, d_ffh, wave_words);
                     size_t ffh_n = static_cast<size_t>(wave_words) * 4 * D;
                     ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
                     launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, wave_words);
-                    ker_residual_bnorm<<<(wave_words + 127) / 128, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
+                    ker_residual_bnorm<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
                     CUDA_CHECK(cudaEventRecord(ev4));
 
                     // Multi-warp parallel per-word routing & CDF evaluation + per-block rANS packer
@@ -1619,10 +1693,17 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMemcpy(d_rawl, raw_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaEventRecord(ev1));
 
-                ker_routed_decode_warp<<<h.n_blocks, 32>>>(
-                    dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
-                    h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
-                );
+                if (m.d_model <= 64U && m.d_inner <= 128U) {
+                    ker_routed_decode_warp<64U, 128U><<<h.n_blocks, 32>>>(
+                        dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                        h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                    );
+                } else {
+                    ker_routed_decode_warp<256U, 256U><<<h.n_blocks, 32>>>(
+                        dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                        h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                    );
+                }
                 CUDA_CHECK(cudaGetLastError());
                 CUDA_CHECK(cudaEventRecord(ev2));
 

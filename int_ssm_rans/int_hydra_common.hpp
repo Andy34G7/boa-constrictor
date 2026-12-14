@@ -126,19 +126,39 @@ HD static inline void int_layernorm_row(const int16_t* x, const int16_t* g, cons
     for (uint32_t i = 0; i < D; ++i) sum_x += static_cast<int64_t>(x[i]);
     int64_t mean = q_shift_round(sum_x, log2_d);
     int64_t var_sum = 0;
-    int64_t diff[256];
     for (uint32_t i = 0; i < D; ++i) {
-        diff[i] = static_cast<int64_t>(x[i]) - mean;
-        var_sum += diff[i] * diff[i];
+        int64_t di = static_cast<int64_t>(x[i]) - mean;
+        var_sum += di * di;
     }
     int64_t var = var_sum >> log2_d;
     int64_t std_v = static_cast<int64_t>(isqrt_u64(static_cast<uint64_t>(var + LN_EPS_Q20)));
     if (std_v < 1) std_v = 1;
     for (uint32_t i = 0; i < D; ++i) {
-        int64_t z = (diff[i] * (1LL << Q_ACT)) / std_v; // truncates toward zero
+        int64_t di = static_cast<int64_t>(x[i]) - mean;
+        int64_t z = (di * (1LL << Q_ACT)) / std_v; // truncates toward zero
         int64_t val = q_shift_round(z * static_cast<int64_t>(g[i]), Q_ACT) + static_cast<int64_t>(b[i]);
         out[i] = clamp_i16(val);
     }
+}
+
+// Register-only 2-symbol cumulative CDF (0-byte stack frame; bit-identical to int_cdf_from_logits(..., 2, ...))
+HD static inline void int_cdf2_from_logits(const int16_t* logits_q8, const uint32_t* sm_lut, uint32_t* cdf) {
+    int64_t z0 = static_cast<int64_t>(logits_q8[0]);
+    int64_t z1 = static_cast<int64_t>(logits_q8[1]);
+    int64_t max_z = (z0 > z1) ? z0 : z1;
+    int64_t d0 = max_z - z0;
+    if (d0 < 0) d0 = 0;
+    if (d0 >= SM_EXP_LEN) d0 = SM_EXP_LEN - 1;
+    int64_t d1 = max_z - z1;
+    if (d1 < 0) d1 = 0;
+    if (d1 >= SM_EXP_LEN) d1 = SM_EXP_LEN - 1;
+    uint64_t w0 = static_cast<uint64_t>(sm_lut[d0]);
+    uint64_t w1 = static_cast<uint64_t>(sm_lut[d1]);
+    uint64_t S = w0 + w1;
+    constexpr uint64_t FREE_W = static_cast<uint64_t>(RANS_M - 2U);
+    cdf[0] = 0;
+    cdf[1] = 1U + static_cast<uint32_t>((FREE_W * w0) / S);
+    cdf[2] = RANS_M;
 }
 
 HD static inline void int_cdf_from_logits(const int16_t* logits_q8, int Ksym, const uint32_t* sm_lut, uint32_t* cdf) {
