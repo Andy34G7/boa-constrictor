@@ -37,7 +37,8 @@ struct QLinearDev {
     uint32_t in_dim;
     uint32_t act_is_i8;
     uint32_t act_rshift;
-    const int8_t* w_q;
+    const int8_t* w_q;     // [out_dim, in_dim] row-major (for tiled batch GEMM)
+    const int32_t* w_q_k4; // [ceil(in_dim/4), out_dim] packed-4 K-major (for coalesced warp reads)
     const int32_t* mul;
     const int32_t* b_q;
 };
@@ -103,6 +104,24 @@ struct DeviceModelOwner {
         q.act_is_i8 = h.act_is_i8;
         q.act_rshift = h.act_rshift;
         q.w_q = upload(h.w_q);
+
+        // Pre-pack [ceil(in_dim/4), out_dim] int32 words so warp lanes (o = lane + 32*m) perform 100% coalesced loads
+        uint32_t k4 = (h.in_dim + 3U) >> 2;
+        std::vector<int32_t> packed(static_cast<size_t>(k4) * h.out_dim, 0);
+        for (uint32_t o = 0; o < h.out_dim; ++o) {
+            for (uint32_t j = 0; j < k4; ++j) {
+                uint32_t v = 0;
+                for (uint32_t t = 0; t < 4U; ++t) {
+                    uint32_t idx = (j << 2) + t;
+                    uint8_t b = (idx < h.in_dim)
+                        ? static_cast<uint8_t>(h.w_q[static_cast<size_t>(o) * h.in_dim + idx])
+                        : 0U;
+                    v |= (static_cast<uint32_t>(b) << (t << 3));
+                }
+                packed[static_cast<size_t>(j) * h.out_dim + o] = static_cast<int32_t>(v);
+            }
+        }
+        q.w_q_k4 = upload(packed);
         q.mul = upload(h.mul);
         q.b_q = upload(h.b_q);
         return q;
@@ -172,31 +191,8 @@ struct DeviceModelOwner {
     }
 };
 
-// ── Device Helper Primitives (Warp-Parallel Exact Integer Math) ──
-
-__device__ static inline int64_t exact_dot_i8_i8(const int8_t* xq, const int8_t* wrow, uint32_t in_dim) {
-    int32_t acc = 0;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
-    // Hardware __dp4a 4-way INT8 dot product (exact associative int32; max |acc| <= 127*127*1024 = 16.5M << 2^31)
-    if (((in_dim & 3U) == 0U) &&
-        ((reinterpret_cast<uintptr_t>(xq) & 3U) == 0U) &&
-        ((reinterpret_cast<uintptr_t>(wrow) & 3U) == 0U)) {
-        const int* x4 = reinterpret_cast<const int*>(xq);
-        const int* w4 = reinterpret_cast<const int*>(wrow);
-        uint32_t n4 = in_dim >> 2;
-        for (uint32_t j = 0; j < n4; ++j) {
-            acc = __dp4a(x4[j], w4[j], acc);
-        }
-        return static_cast<int64_t>(acc);
-    }
-#endif
-    for (uint32_t j = 0; j < in_dim; ++j) {
-        acc += static_cast<int32_t>(xq[j]) * static_cast<int32_t>(wrow[j]);
-    }
-    return static_cast<int64_t>(acc);
-}
-
-// Warp-cooperative QLinear: x is in __shared__, out is in __shared__, s_xq[1024] is 4-byte-aligned scratch
+// Warp-cooperative QLinear with 100% coalesced packed-4 weight loads (ql.w_q_k4):
+// x is in __shared__, out is in __shared__, s_xq[1024] is 4-byte-aligned scratch
 __device__ static inline void warp_qlinear_row(
     const QLinearDev& ql,
     const int16_t* s_x,
@@ -204,25 +200,54 @@ __device__ static inline void warp_qlinear_row(
     int8_t* s_xq,
     int lane
 ) {
+    const uint32_t k4 = (ql.in_dim + 3U) >> 2;
+    const uint32_t in_pad = k4 << 2;
     if (ql.act_is_i8) {
-        for (uint32_t j = static_cast<uint32_t>(lane); j < ql.in_dim; j += 32U) {
-            s_xq[j] = clamp_i8_sym(q_shift_round(static_cast<int64_t>(s_x[j]), static_cast<int>(ql.act_rshift)));
+        for (uint32_t j = static_cast<uint32_t>(lane); j < in_pad; j += 32U) {
+            s_xq[j] = (j < ql.in_dim)
+                ? clamp_i8_sym(q_shift_round(static_cast<int64_t>(s_x[j]), static_cast<int>(ql.act_rshift)))
+                : static_cast<int8_t>(0);
         }
         __syncwarp();
+        const int* x4 = reinterpret_cast<const int*>(s_xq);
         for (uint32_t o = static_cast<uint32_t>(lane); o < ql.out_dim; o += 32U) {
+            int32_t acc32 = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+            for (uint32_t j = 0; j < k4; ++j) {
+                int w4 = __ldg(ql.w_q_k4 + static_cast<size_t>(j) * ql.out_dim + o);
+                acc32 = __dp4a(x4[j], w4, acc32);
+            }
+#else
             const int8_t* wrow = ql.w_q + static_cast<size_t>(o) * ql.in_dim;
-            int64_t acc = exact_dot_i8_i8(s_xq, wrow, ql.in_dim);
-            int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[o]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[o]);
+            for (uint32_t j = 0; j < ql.in_dim; ++j) {
+                acc32 += static_cast<int32_t>(s_xq[j]) * static_cast<int32_t>(wrow[j]);
+            }
+#endif
+            int64_t scaled = q_shift_round(static_cast<int64_t>(acc32) * static_cast<int64_t>(__ldg(ql.mul + o)), REQ_SHIFT)
+                           + static_cast<int64_t>(__ldg(ql.b_q + o));
             s_out[o] = clamp_i16(scaled);
         }
     } else {
+        const uint32_t k4_full = ql.in_dim >> 2;
         for (uint32_t o = static_cast<uint32_t>(lane); o < ql.out_dim; o += 32U) {
-            const int8_t* wrow = ql.w_q + static_cast<size_t>(o) * ql.in_dim;
             int64_t acc = 0;
-            for (uint32_t j = 0; j < ql.in_dim; ++j) {
-                acc += static_cast<int64_t>(s_x[j]) * static_cast<int64_t>(wrow[j]);
+            for (uint32_t j = 0; j < k4_full; ++j) {
+                uint32_t w4 = static_cast<uint32_t>(__ldg(ql.w_q_k4 + static_cast<size_t>(j) * ql.out_dim + o));
+                uint32_t base = j << 2;
+                int32_t w0 = static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(w4)));
+                int32_t w1 = static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(w4 >> 8)));
+                int32_t w2 = static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(w4 >> 16)));
+                int32_t w3 = static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(w4 >> 24)));
+                acc += static_cast<int64_t>(s_x[base + 0]) * w0
+                     + static_cast<int64_t>(s_x[base + 1]) * w1
+                     + static_cast<int64_t>(s_x[base + 2]) * w2
+                     + static_cast<int64_t>(s_x[base + 3]) * w3;
             }
-            int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[o]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[o]);
+            for (uint32_t j = (k4_full << 2); j < ql.in_dim; ++j) {
+                acc += static_cast<int64_t>(s_x[j]) * static_cast<int64_t>(__ldg(ql.w_q + static_cast<size_t>(o) * ql.in_dim + j));
+            }
+            int64_t scaled = q_shift_round(acc * static_cast<int64_t>(__ldg(ql.mul + o)), REQ_SHIFT)
+                           + static_cast<int64_t>(__ldg(ql.b_q + o));
             s_out[o] = clamp_i16(scaled);
         }
     }
@@ -351,38 +376,149 @@ __global__ void ker_prepare_words_and_embeds(
     }
 }
 
-// 2. Bulk Associative Integer GEMM kernel: [M, in_dim] x [out_dim, in_dim]^T -> [M, out_dim]
-//    Uses exact int32/__dp4a (W8A8) or exact int64 (W8A16) — bit-identical to CPU across any batch M!
-__global__ void ker_qlinear_batch(
+// 2. Shared-Memory Tiled, Bank-Conflict-Free Associative Integer GEMM kernels:
+//    [M, in_dim] x [out_dim, in_dim]^T -> [M, out_dim]
+//    BM=32, BN=32, BK=32, block=(32, 8) -> 4 outputs/thread, 100% coalesced X/W/Out, hardware __dp4a for W8A8.
+//    Integer addition is strictly associative -> bit-identical to CPU across any M, in_dim, out_dim!
+__global__ void ker_qlinear_batch_i8(
     QLinearDev ql,
-    const int16_t* X,
-    int16_t* Out,
+    const int16_t* __restrict__ X,
+    int16_t* __restrict__ Out,
     uint32_t M
 ) {
-    // M (rows) on blockIdx.x (up to 2^31-1); out_dim on blockIdx.y (<= 256)
-    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t col = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= M || col >= ql.out_dim) return;
+    constexpr uint32_t BM = 32;
+    constexpr uint32_t BN = 32;
+    constexpr uint32_t BK = 32;
+    __shared__ alignas(4) int8_t s_X[BM][BK + 4]; // +4B pad: 4B-aligned rows, zero bank conflicts
+    __shared__ alignas(4) int8_t s_W[BN][BK + 4];
 
-    const int16_t* xrow = X + static_cast<size_t>(row) * ql.in_dim;
-    const int8_t* wrow = ql.w_q + static_cast<size_t>(col) * ql.in_dim;
-    int64_t acc = 0;
+    const uint32_t row0 = blockIdx.x * BM;
+    const uint32_t col0 = blockIdx.y * BN;
+    const uint32_t tx = threadIdx.x; // 0..31
+    const uint32_t ty = threadIdx.y; // 0..7
+    const int rshift = static_cast<int>(ql.act_rshift);
 
-    if (ql.act_is_i8) {
-        int32_t acc32 = 0;
-        for (uint32_t j = 0; j < ql.in_dim; ++j) {
-            int8_t xq = clamp_i8_sym(q_shift_round(static_cast<int64_t>(xrow[j]), static_cast<int>(ql.act_rshift)));
-            acc32 += static_cast<int32_t>(xq) * static_cast<int32_t>(wrow[j]);
+    int32_t acc[4] = {0, 0, 0, 0};
+
+    for (uint32_t k0 = 0; k0 < ql.in_dim; k0 += BK) {
+        const uint32_t gk = k0 + tx;
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            uint32_t r = ty + (p << 3);
+            uint32_t gr = row0 + r;
+            if (gr < M && gk < ql.in_dim) {
+                int16_t xv = X[static_cast<size_t>(gr) * ql.in_dim + gk];
+                s_X[r][tx] = clamp_i8_sym(q_shift_round(static_cast<int64_t>(xv), rshift));
+            } else {
+                s_X[r][tx] = 0;
+            }
+            uint32_t gn = col0 + r;
+            s_W[r][tx] = (gn < ql.out_dim && gk < ql.in_dim)
+                ? __ldg(ql.w_q + static_cast<size_t>(gn) * ql.in_dim + gk)
+                : static_cast<int8_t>(0);
         }
-        acc = static_cast<int64_t>(acc32);
-    } else {
-        for (uint32_t j = 0; j < ql.in_dim; ++j) {
-            acc += static_cast<int64_t>(xrow[j]) * static_cast<int64_t>(wrow[j]);
+        __syncthreads();
+
+        const int* w4 = reinterpret_cast<const int*>(s_W[tx]);
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            const int* x4 = reinterpret_cast<const int*>(s_X[ty + (p << 3)]);
+            int32_t a = acc[p];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+            #pragma unroll
+            for (uint32_t j = 0; j < (BK >> 2); ++j) {
+                a = __dp4a(x4[j], w4[j], a);
+            }
+#else
+            const int8_t* xb = s_X[ty + (p << 3)];
+            const int8_t* wb = s_W[tx];
+            #pragma unroll
+            for (uint32_t j = 0; j < BK; ++j) {
+                a += static_cast<int32_t>(xb[j]) * static_cast<int32_t>(wb[j]);
+            }
+#endif
+            acc[p] = a;
         }
+        __syncthreads();
     }
 
-    int64_t scaled = q_shift_round(acc * static_cast<int64_t>(ql.mul[col]), REQ_SHIFT) + static_cast<int64_t>(ql.b_q[col]);
-    Out[static_cast<size_t>(row) * ql.out_dim + col] = clamp_i16(scaled);
+    const uint32_t col = col0 + tx;
+    if (col < ql.out_dim) {
+        const int64_t mul_c = static_cast<int64_t>(__ldg(ql.mul + col));
+        const int64_t b_c = static_cast<int64_t>(__ldg(ql.b_q + col));
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            uint32_t row = row0 + ty + (p << 3);
+            if (row < M) {
+                int64_t scaled = q_shift_round(static_cast<int64_t>(acc[p]) * mul_c, REQ_SHIFT) + b_c;
+                Out[static_cast<size_t>(row) * ql.out_dim + col] = clamp_i16(scaled);
+            }
+        }
+    }
+}
+
+__global__ void ker_qlinear_batch_i16(
+    QLinearDev ql,
+    const int16_t* __restrict__ X,
+    int16_t* __restrict__ Out,
+    uint32_t M
+) {
+    constexpr uint32_t BM = 32;
+    constexpr uint32_t BN = 32;
+    constexpr uint32_t BK = 32;
+    __shared__ int16_t s_X[BM][BK + 2];
+    __shared__ int8_t s_W[BN][BK + 4];
+
+    const uint32_t row0 = blockIdx.x * BM;
+    const uint32_t col0 = blockIdx.y * BN;
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+
+    int64_t acc[4] = {0, 0, 0, 0};
+
+    for (uint32_t k0 = 0; k0 < ql.in_dim; k0 += BK) {
+        const uint32_t gk = k0 + tx;
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            uint32_t r = ty + (p << 3);
+            uint32_t gr = row0 + r;
+            s_X[r][tx] = (gr < M && gk < ql.in_dim)
+                ? X[static_cast<size_t>(gr) * ql.in_dim + gk]
+                : static_cast<int16_t>(0);
+            uint32_t gn = col0 + r;
+            s_W[r][tx] = (gn < ql.out_dim && gk < ql.in_dim)
+                ? __ldg(ql.w_q + static_cast<size_t>(gn) * ql.in_dim + gk)
+                : static_cast<int8_t>(0);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            const int16_t* xr = s_X[ty + (p << 3)];
+            const int8_t* wr = s_W[tx];
+            int64_t a = acc[p];
+            #pragma unroll
+            for (uint32_t j = 0; j < BK; ++j) {
+                a += static_cast<int64_t>(xr[j]) * static_cast<int64_t>(wr[j]);
+            }
+            acc[p] = a;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t col = col0 + tx;
+    if (col < ql.out_dim) {
+        const int64_t mul_c = static_cast<int64_t>(__ldg(ql.mul + col));
+        const int64_t b_c = static_cast<int64_t>(__ldg(ql.b_q + col));
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            uint32_t row = row0 + ty + (p << 3);
+            if (row < M) {
+                int64_t scaled = q_shift_round(acc[p] * mul_c, REQ_SHIFT) + b_c;
+                Out[static_cast<size_t>(row) * ql.out_dim + col] = clamp_i16(scaled);
+            }
+        }
+    }
 }
 
 // Overwrite position t==0 of each block in x_seq with bos_embed_q10
@@ -544,77 +680,91 @@ __global__ void ker_residual_bnorm(
     int_layernorm_row(tmp, g, b, H_all + static_cast<size_t>(row) * D, D);
 }
 
-// 6. Warp-Parallel 3-Action Causal Routed Head Evaluation + Cumulative 16-bit CDF + Backward rANS Encode!
-//    1 warp (32 threads) per independent block. Only evaluates heads 1, 2, 3 on surviving words!
-__global__ void ker_routed_encode_warp(
+// Compact 32-byte per-word output of parallel routed head evaluation (zero inter-warp contention)
+struct alignas(4) WordRoutedOut {
+    RansEvent ev[6];   // 24 B (max 6 coded events per word)
+    uint8_t raw[2];    // 2 B (max 2 raw bypass bytes)
+    uint8_t n_ev;      // 1 B
+    uint8_t n_raw;     // 1 B
+    uint8_t head_mask; // 1 B (bit k set if head k executed)
+    uint8_t flags;     // 1 B (bit0=z_hit, bit1=z_miss, bit2=l16_hit, bit3=l16_miss, bit4=byp)
+    uint8_t cdf_cnt;   // 1 B
+    uint8_t pad;       // 1 B -> total 32 B
+};
+
+// 6a. Multi-Warp Parallel Routed Head Evaluation + Cumulative 16-bit CDF!
+//     grid = (n_blocks, WPB), block = 32: WPB warps per block evaluate words in parallel across all SMs!
+__global__ void ker_routed_eval_words(
     IntHydraModelDev m,
-    const int16_t* H_all,
-    const uint8_t* words_m,
-    const uint32_t* blk_word_offs,
-    const uint32_t* blk_nwords,
+    const int16_t* __restrict__ H_all,
+    const uint8_t* __restrict__ words_m,
+    const uint32_t* __restrict__ blk_word_offs,
+    const uint32_t* __restrict__ blk_nwords,
     uint32_t n_blocks,
-    uint32_t max_events_per_blk,
-    uint32_t max_rans_words_per_blk,
-    uint32_t max_raw_bytes_per_blk,
-    RansEvent* d_event_scratch,
-    uint32_t* d_rans_out,
-    uint32_t* d_rans_lens,
-    uint8_t* d_raw_out,
-    uint32_t* d_raw_lens,
-    BlockStats* d_stats
+    WordRoutedOut* __restrict__ d_word_out
 ) {
     uint32_t b = blockIdx.x;
     if (b >= n_blocks) return;
+    uint32_t w_id = blockIdx.y;
+    uint32_t n_w = gridDim.y;
     int lane = threadIdx.x;
 
+    // Union-compressed shared memory (~4.6 KB -> high SM occupancy!)
     __shared__ int16_t s_H[256];
-    __shared__ int16_t s_inp[1024];
     __shared__ int16_t s_h1[256];
-    __shared__ alignas(4) int8_t s_xq[1024];
     __shared__ int16_t s_logits[256];
-    __shared__ uint32_t s_w[256];
-    __shared__ uint32_t s_cdf[257];
-    __shared__ uint64_t s_lane_pref[33];
+    __shared__ union {
+        struct {
+            int16_t inp[1024];
+            alignas(4) int8_t xq[1024];
+        } lin;
+        struct {
+            uint32_t w[256];
+            uint32_t cdf[257];
+            uint64_t lane_pref[33];
+        } cdfw;
+    } u_buf;
     __shared__ uint32_t s_cdf2[3];
     __shared__ int s_skip_flag;
 
-    uint32_t base_w = blk_word_offs[b];
-    uint32_t nw = blk_nwords[b];
-    RansEvent* evs = d_event_scratch + static_cast<size_t>(b) * max_events_per_blk;
-    uint8_t* raw_dst = d_raw_out + static_cast<size_t>(b) * max_raw_bytes_per_blk;
-    uint32_t n_ev = 0;
-    uint32_t n_raw = 0;
+    int16_t* s_inp = u_buf.lin.inp;
+    int8_t* s_xq = u_buf.lin.xq;
 
-    BlockStats st{};
+    const uint32_t base_w = blk_word_offs[b];
+    const uint32_t nw = blk_nwords[b];
     const uint32_t D = m.d_model;
 
     auto warp_eval_head = [&](int k, const uint8_t* w) {
         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[d] = s_H[d];
         for (int j = 0; j < k; ++j) {
             const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(w[j]) * D;
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = emb[d];
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp[(j + 1) * D + d] = __ldg(emb + d);
         }
         __syncwarp();
         warp_qlinear_row(m.head_fc1[k], s_inp, s_h1, s_xq, lane);
         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
         __syncwarp();
         warp_qlinear_row(m.head_fc2[k], s_h1, s_logits, s_xq, lane);
-        warp_build_cdf256(s_logits, m.sm_exp_lut, s_w, s_cdf, s_lane_pref, lane);
+        warp_build_cdf256(s_logits, m.sm_exp_lut, u_buf.cdfw.w, u_buf.cdfw.cdf, u_buf.cdfw.lane_pref, lane);
     };
 
-    for (uint32_t t = 0; t < nw; ++t) {
-        const int16_t* H_g = H_all + static_cast<size_t>(base_w + t) * D;
+    for (uint32_t t = w_id; t < nw; t += n_w) {
+        const uint32_t widx = base_w + t;
+        const int16_t* H_g = H_all + static_cast<size_t>(widx) * D;
         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_H[d] = H_g[d];
         __syncwarp();
-        const uint8_t* w = words_m + static_cast<size_t>(base_w + t) * 4;
+        const uint8_t* w = words_m + static_cast<size_t>(widx) * 4;
+
+        WordRoutedOut rec{};
 
         // 1) Head 0
         warp_eval_head(0, w);
         if (lane == 0) {
-            st.head_exec[0]++;
-            st.cdf_builds++;
+            rec.head_mask |= 1U;
+            rec.cdf_cnt++;
             uint32_t s0 = w[0];
-            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s0]), static_cast<uint16_t>(s_cdf[s0 + 1] - s_cdf[s0])};
+            rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s0]),
+                                  static_cast<uint16_t>(u_buf.cdfw.cdf[s0 + 1] - u_buf.cdfw.cdf[s0])};
         }
 
         // 2) Zero-word shortcut
@@ -625,59 +775,66 @@ __global__ void ker_routed_encode_warp(
             warp_qlinear_row(m.zero_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
                 int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
-                st.cdf_builds++;
+                rec.cdf_cnt++;
                 uint32_t is_z = (w[1] == 0 && w[2] == 0 && w[3] == 0) ? 1U : 0U;
-                evs[n_ev++] = {static_cast<uint16_t>(s_cdf2[is_z]), static_cast<uint16_t>(s_cdf2[is_z + 1] - s_cdf2[is_z])};
+                rec.ev[rec.n_ev++] = {static_cast<uint16_t>(s_cdf2[is_z]),
+                                      static_cast<uint16_t>(s_cdf2[is_z + 1] - s_cdf2[is_z])};
                 s_skip_flag = static_cast<int>(is_z);
-                if (is_z) st.zero_hits++;
-                else st.zero_misses++;
+                rec.flags |= is_z ? 1U : 2U;
             }
             __syncwarp();
-            if (s_skip_flag) continue;
+            if (s_skip_flag) {
+                if (lane == 0) d_word_out[widx] = rec;
+                continue;
+            }
         }
 
         // 3) Head 1
         warp_eval_head(1, w);
         if (lane == 0) {
-            st.head_exec[1]++;
-            st.cdf_builds++;
+            rec.head_mask |= 2U;
+            rec.cdf_cnt++;
             uint32_t s1 = w[1];
-            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s1]), static_cast<uint16_t>(s_cdf[s1 + 1] - s_cdf[s1])};
+            rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s1]),
+                                  static_cast<uint16_t>(u_buf.cdfw.cdf[s1 + 1] - u_buf.cdfw.cdf[s1])};
+        }
+
+        // Prepare shared [H, emb(w0), emb(w1)] once for low16_head & ent_gate
+        if (m.has_low16_head || m.has_ent_gate) {
+            const int16_t* e0 = m.byte_embed_q10 + static_cast<size_t>(w[0]) * D;
+            const int16_t* e1 = m.byte_embed_q10 + static_cast<size_t>(w[1]) * D;
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                s_inp[d] = s_H[d];
+                s_inp[D + d] = __ldg(e0 + d);
+                s_inp[2 * D + d] = __ldg(e1 + d);
+            }
+            __syncwarp();
         }
 
         // 4) Low16-zero shortcut
         if (m.has_low16_head) {
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
-                s_inp[d] = s_H[d];
-                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(w[0]) * D + d];
-                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(w[1]) * D + d];
-            }
-            __syncwarp();
             warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
             for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
             __syncwarp();
             warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
                 int_cdf_from_logits(s_logits, 2, m.sm_exp_lut, s_cdf2);
-                st.cdf_builds++;
+                rec.cdf_cnt++;
                 uint32_t is_l16 = (w[2] == 0 && w[3] == 0) ? 1U : 0U;
-                evs[n_ev++] = {static_cast<uint16_t>(s_cdf2[is_l16]), static_cast<uint16_t>(s_cdf2[is_l16 + 1] - s_cdf2[is_l16])};
+                rec.ev[rec.n_ev++] = {static_cast<uint16_t>(s_cdf2[is_l16]),
+                                      static_cast<uint16_t>(s_cdf2[is_l16 + 1] - s_cdf2[is_l16])};
                 s_skip_flag = static_cast<int>(is_l16);
-                if (is_l16) st.low16_hits++;
-                else st.low16_misses++;
+                rec.flags |= is_l16 ? 4U : 8U;
             }
             __syncwarp();
-            if (s_skip_flag) continue;
+            if (s_skip_flag) {
+                if (lane == 0) d_word_out[widx] = rec;
+                continue;
+            }
         }
 
-        // 5) Causal entropy-gated raw bypass
+        // 5) Causal entropy-gated raw bypass (reuses s_inp already loaded above!)
         if (m.has_ent_gate) {
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
-                s_inp[d] = s_H[d];
-                s_inp[D + d] = m.byte_embed_q10[static_cast<size_t>(w[0]) * D + d];
-                s_inp[2 * D + d] = m.byte_embed_q10[static_cast<size_t>(w[1]) * D + d];
-            }
-            __syncwarp();
             warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
             for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
             __syncwarp();
@@ -686,41 +843,98 @@ __global__ void ker_routed_encode_warp(
                 int skip = (static_cast<int32_t>(s_logits[0]) >= m.ent_gate_thresh_q8) ? 1 : 0;
                 s_skip_flag = skip;
                 if (skip) {
-                    raw_dst[n_raw++] = w[2];
-                    raw_dst[n_raw++] = w[3];
-                    st.raw_bypass_words++;
-                    st.raw_side_bytes += 2;
+                    rec.raw[0] = w[2];
+                    rec.raw[1] = w[3];
+                    rec.n_raw = 2;
+                    rec.flags |= 16U;
                 }
             }
             __syncwarp();
-            if (s_skip_flag) continue;
+            if (s_skip_flag) {
+                if (lane == 0) d_word_out[widx] = rec;
+                continue;
+            }
         }
 
         // 6) Heads 2 & 3
         warp_eval_head(2, w);
         if (lane == 0) {
-            st.head_exec[2]++;
-            st.cdf_builds++;
+            rec.head_mask |= 4U;
+            rec.cdf_cnt++;
             uint32_t s2 = w[2];
-            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s2]), static_cast<uint16_t>(s_cdf[s2 + 1] - s_cdf[s2])};
+            rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s2]),
+                                  static_cast<uint16_t>(u_buf.cdfw.cdf[s2 + 1] - u_buf.cdfw.cdf[s2])};
         }
         warp_eval_head(3, w);
         if (lane == 0) {
-            st.head_exec[3]++;
-            st.cdf_builds++;
+            rec.head_mask |= 8U;
+            rec.cdf_cnt++;
             uint32_t s3 = w[3];
-            evs[n_ev++] = {static_cast<uint16_t>(s_cdf[s3]), static_cast<uint16_t>(s_cdf[s3 + 1] - s_cdf[s3])};
+            rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s3]),
+                                  static_cast<uint16_t>(u_buf.cdfw.cdf[s3 + 1] - u_buf.cdfw.cdf[s3])};
+            d_word_out[widx] = rec;
+        }
+    }
+}
+
+// 6b. Per-Block Backward 16-bit rANS Packer + Forward Raw Side-Stream Collector (1 thread per block)
+__global__ void ker_pack_rans_blocks(
+    const WordRoutedOut* __restrict__ d_word_out,
+    const uint32_t* __restrict__ blk_word_offs,
+    const uint32_t* __restrict__ blk_nwords,
+    uint32_t n_blocks,
+    uint32_t max_rans_words_per_blk,
+    uint32_t max_raw_bytes_per_blk,
+    uint32_t* __restrict__ d_rans_out,
+    uint32_t* __restrict__ d_rans_lens,
+    uint8_t* __restrict__ d_raw_out,
+    uint32_t* __restrict__ d_raw_lens,
+    BlockStats* __restrict__ d_stats
+) {
+    uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+
+    const uint32_t base_w = blk_word_offs[b];
+    const uint32_t nw = blk_nwords[b];
+    const WordRoutedOut* wout = d_word_out + base_w;
+    uint8_t* raw_dst = d_raw_out + static_cast<size_t>(b) * max_raw_bytes_per_blk;
+    uint32_t* rdst = d_rans_out + static_cast<size_t>(b) * max_rans_words_per_blk;
+
+    BlockStats st{};
+    uint32_t n_raw = 0;
+    uint32_t n_ev_tot = 0;
+
+    // Forward pass: collect raw bypass bytes in exact forward word order + stats
+    for (uint32_t t = 0; t < nw; ++t) {
+        const WordRoutedOut& r = wout[t];
+        n_ev_tot += r.n_ev;
+        st.cdf_builds += r.cdf_cnt;
+        uint8_t hm = r.head_mask;
+        if (hm & 1U) st.head_exec[0]++;
+        if (hm & 2U) st.head_exec[1]++;
+        if (hm & 4U) st.head_exec[2]++;
+        if (hm & 8U) st.head_exec[3]++;
+        uint8_t fl = r.flags;
+        if (fl & 1U) st.zero_hits++;
+        if (fl & 2U) st.zero_misses++;
+        if (fl & 4U) st.low16_hits++;
+        if (fl & 8U) st.low16_misses++;
+        if (fl & 16U) {
+            st.raw_bypass_words++;
+            st.raw_side_bytes += r.n_raw;
+            raw_dst[n_raw++] = r.raw[0];
+            raw_dst[n_raw++] = r.raw[1];
         }
     }
 
-    // 7. Backward 16-bit rANS encode on lane 0 (matching CPU rans16_encode_events_reverse bit-for-bit!)
-    if (lane == 0) {
-        uint32_t* rdst = d_rans_out + static_cast<size_t>(b) * max_rans_words_per_blk;
-        uint64_t state = RANS_L;
-        uint32_t widx = 0;
-        for (int i = static_cast<int>(n_ev) - 1; i >= 0; --i) {
-            uint64_t start = evs[i].start;
-            uint64_t freq = evs[i].freq;
+    // Backward pass: exact 16-bit rANS reverse encoding matching CPU bit-for-bit
+    uint64_t state = RANS_L;
+    uint32_t widx = 0;
+    for (int t = static_cast<int>(nw) - 1; t >= 0; --t) {
+        const WordRoutedOut& r = wout[t];
+        for (int i = static_cast<int>(r.n_ev) - 1; i >= 0; --i) {
+            uint64_t start = r.ev[i].start;
+            uint64_t freq = r.ev[i].freq;
             uint64_t max_state = ((RANS_L >> RANS_P) << 32) * freq;
             if (state >= max_state) {
                 rdst[widx++] = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
@@ -728,19 +942,19 @@ __global__ void ker_routed_encode_warp(
             }
             state = ((state / freq) << RANS_P) + (state % freq) + start;
         }
-        rdst[widx++] = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
-        rdst[widx++] = static_cast<uint32_t>(state >> 32);
-        // Reverse emitted words in-place
-        for (uint32_t l = 0, r = widx - 1; l < r; ++l, --r) {
-            uint32_t tmp = rdst[l];
-            rdst[l] = rdst[r];
-            rdst[r] = tmp;
-        }
-        d_rans_lens[b] = widx;
-        d_raw_lens[b] = n_raw;
-        st.rans_events = n_ev;
-        d_stats[b] = st;
     }
+    rdst[widx++] = static_cast<uint32_t>(state & 0xFFFFFFFFULL);
+    rdst[widx++] = static_cast<uint32_t>(state >> 32);
+    for (uint32_t l = 0, r = widx - 1; l < r; ++l, --r) {
+        uint32_t tmp = rdst[l];
+        rdst[l] = rdst[r];
+        rdst[r] = tmp;
+    }
+
+    d_rans_lens[b] = widx;
+    d_raw_lens[b] = n_raw;
+    st.rans_events = n_ev_tot;
+    d_stats[b] = st;
 }
 
 // ── STREAMING DECODE KERNEL (1 warp per independent block, parallel across N_blocks!) ──
@@ -766,23 +980,37 @@ __global__ void ker_routed_decode_warp(
     if (b >= n_blocks) return;
     int lane = threadIdx.x;
 
+    // Union-compressed shared memory (~7.5 KB vs 13.4 KB -> ~2x SM occupancy on T4!)
     __shared__ int16_t s_x[256];
-    __shared__ int16_t s_ln[256];
-    __shared__ int16_t s_xz[512];
-    __shared__ int16_t s_xs[256];
-    __shared__ int16_t s_zs[256];
-    __shared__ int16_t s_deltaBC[128];
-    __shared__ int16_t s_dt[256];
-    __shared__ int16_t s_gated[256];
-    __shared__ int16_t s_ffh[1024];
     __shared__ int16_t s_H[256];
-    __shared__ int16_t s_inp[1024];
+    __shared__ int16_t s_ln[256];
     __shared__ int16_t s_h1[256];
-    __shared__ alignas(4) int8_t s_xq[1024];
-    __shared__ int16_t s_logits[256];
-    __shared__ uint32_t s_w[256];
-    __shared__ uint32_t s_cdf[257];
-    __shared__ uint64_t s_lane_pref[33];
+    __shared__ union {
+        struct {
+            int16_t inp[1024]; // also aliased as s_ffh[1024] during FF1->GELU->FF2
+            alignas(4) int8_t xq[1024];
+        } lin;
+        struct {
+            uint32_t w[256];
+            uint32_t cdf[257];
+            uint64_t lane_pref[33];
+        } cdfw;
+    } u_big;
+    __shared__ union {
+        struct {
+            int16_t xs[256];
+            int16_t zs[256];
+            union {
+                int16_t xz[512];
+                struct {
+                    int16_t deltaBC[128];
+                    int16_t dt[256];
+                    int16_t gated[256];
+                } ssm;
+            } sub;
+        } mamba;
+        int16_t logits[256];
+    } u_mid;
     __shared__ uint32_t s_cdf2[3];
     __shared__ uint32_t s_found;
     __shared__ uint32_t s_slot;
@@ -791,9 +1019,24 @@ __global__ void ker_routed_decode_warp(
     __shared__ int s_done_word;
     __shared__ int s_err;
 
+    int16_t* s_inp = u_big.lin.inp;
+    int16_t* s_ffh = u_big.lin.inp;
+    int8_t* s_xq = u_big.lin.xq;
+    int16_t* s_xs = u_mid.mamba.xs;
+    int16_t* s_zs = u_mid.mamba.zs;
+    int16_t* s_xz = u_mid.mamba.sub.xz;
+    int16_t* s_deltaBC = u_mid.mamba.sub.ssm.deltaBC;
+    int16_t* s_dt = u_mid.mamba.sub.ssm.dt;
+    int16_t* s_gated = u_mid.mamba.sub.ssm.gated;
+    int16_t* s_logits = u_mid.logits;
+    uint32_t* s_w = u_big.cdfw.w;
+    uint32_t* s_cdf = u_big.cdfw.cdf;
+    uint64_t* s_lane_pref = u_big.cdfw.lane_pref;
+
     const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv;
-    int16_t* conv_buf = d_conv_state + static_cast<size_t>(b) * ED * (DC - 1);
-    int32_t* h_q16 = d_ssm_state + static_cast<size_t>(b) * ED * N;
+    // Coalesced [DC-1, ED] and [N, ED] state layouts per block (adjacent lanes read adjacent ed!)
+    int16_t* conv_buf = d_conv_state + static_cast<size_t>(b) * (DC - 1) * ED;
+    int32_t* h_q16 = d_ssm_state + static_cast<size_t>(b) * N * ED;
 
     for (uint32_t i = static_cast<uint32_t>(lane); i < ED * (DC - 1); i += 32U) conv_buf[i] = 0;
     for (uint32_t i = static_cast<uint32_t>(lane); i < ED * N; i += 32U) h_q16[i] = 0;
@@ -880,49 +1123,47 @@ __global__ void ker_routed_decode_warp(
         __syncwarp();
         warp_qlinear_row(m.in_proj, s_ln, s_xz, s_xq, lane);
 
-        // Warp-parallel conv1d + SiLU across ED channels
+        // Warp-parallel conv1d + SiLU across ED channels (coalesced [tap * ED + ed] state!)
         for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
-            int16_t* cb = conv_buf + ed * (DC - 1);
             const int8_t* cw = m.conv_w_q + ed * DC;
             int64_t acc = 0;
             for (uint32_t tap = 0; tap < DC - 1; ++tap) {
-                acc += static_cast<int64_t>(cb[tap]) * static_cast<int64_t>(cw[tap]);
+                acc += static_cast<int64_t>(conv_buf[tap * ED + ed]) * static_cast<int64_t>(__ldg(cw + tap));
             }
             int16_t x_in = s_xz[ed];
-            acc += static_cast<int64_t>(x_in) * static_cast<int64_t>(cw[DC - 1]);
-            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
+            acc += static_cast<int64_t>(x_in) * static_cast<int64_t>(__ldg(cw + DC - 1));
+            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(__ldg(m.conv_mul + ed)), REQ_SHIFT) + static_cast<int64_t>(__ldg(m.conv_b_q + ed)));
             s_xs[ed] = lut_silu(xc, m.silu_lut);
             s_zs[ed] = lut_silu(s_xz[ED + ed], m.silu_lut);
-            for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) cb[tap] = cb[tap + 1];
-            cb[DC - 2] = x_in;
+            for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) conv_buf[tap * ED + ed] = conv_buf[(tap + 1) * ED + ed];
+            conv_buf[(DC - 2) * ED + ed] = x_in;
         }
         __syncwarp();
 
         warp_qlinear_row(m.x_proj, s_xs, s_deltaBC, s_xq, lane);
         warp_qlinear_row(m.dt_proj, s_deltaBC, s_dt, s_xq, lane);
 
-        // Warp-parallel SSM step across ED channels
+        // Warp-parallel SSM step across ED channels (coalesced [n * ED + ed] state!)
         const int16_t* B_q10 = s_deltaBC + R;
         const int16_t* C_q10 = s_deltaBC + R + N;
         for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
             int64_t dt_q14 = lut_softplus(s_dt[ed], m.softplus_lut);
-            int32_t* h_row = h_q16 + ed * N;
             const int32_t* A_row = m.A_neg_q10 + ed * N;
             int64_t x_val = static_cast<int64_t>(s_xs[ed]);
             int64_t y_sum = 0;
             for (uint32_t n = 0; n < N; ++n) {
-                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(__ldg(A_row + n)), 12);
                 if (u_q12 < 0) u_q12 = 0;
                 if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-                int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+                int64_t dA_q16 = static_cast<int64_t>(__ldg(m.exp_neg_lut + u_q12));
                 int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
                 int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
-                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
+                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_q16[n * ED + ed]), 16) + dBx_q16;
                 int32_t h_new = clamp_i32_sym(h_raw);
-                h_row[n] = h_new;
+                h_q16[n * ED + ed] = h_new;
                 y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
             }
-            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(m.D_q10[ed]) * x_val, 10);
+            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(__ldg(m.D_q10 + ed)) * x_val, 10);
             int16_t y_ssm = clamp_i16(yt);
             s_gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(s_zs[ed]), Q_ACT));
         }
@@ -1073,9 +1314,13 @@ __global__ void ker_routed_decode_warp(
 // ── Host Driver with CUDA Event Stage Profiling ──
 
 static void launch_qlinear(QLinearDev ql, const int16_t* d_X, int16_t* d_Out, uint32_t M) {
-    dim3 blk(16, 16);
-    dim3 grd((M + 15) / 16, (ql.out_dim + 15) / 16);
-    ker_qlinear_batch<<<grd, blk>>>(ql, d_X, d_Out, M);
+    dim3 blk(32, 8);
+    dim3 grd((M + 31U) >> 5, (ql.out_dim + 31U) >> 5);
+    if (ql.act_is_i8) {
+        ker_qlinear_batch_i8<<<grd, blk>>>(ql, d_X, d_Out, M);
+    } else {
+        ker_qlinear_batch_i16<<<grd, blk>>>(ql, d_X, d_Out, M);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1111,13 +1356,14 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> in_buf(in_sz);
         if (in_sz > 0) fin.read(reinterpret_cast<char*>(in_buf.data()), in_sz);
 
-        cudaEvent_t ev0, ev1, ev2, ev3, ev4, ev5;
+        cudaEvent_t ev0, ev1, ev2, ev3, ev4, ev5, ev6;
         CUDA_CHECK(cudaEventCreate(&ev0));
         CUDA_CHECK(cudaEventCreate(&ev1));
         CUDA_CHECK(cudaEventCreate(&ev2));
         CUDA_CHECK(cudaEventCreate(&ev3));
         CUDA_CHECK(cudaEventCreate(&ev4));
         CUDA_CHECK(cudaEventCreate(&ev5));
+        CUDA_CHECK(cudaEventCreate(&ev6));
 
         if (mode == "encode") {
             if (block_bytes == 0 || (block_bytes % m.K) != 0) throw std::runtime_error("Invalid block_bytes");
@@ -1141,13 +1387,12 @@ int main(int argc, char** argv) {
             if (tail_len > 0) out_buf.insert(out_buf.end(), in_buf.data() + body_len, in_buf.data() + orig_len);
 
             BlockStats tot{};
-            double h2d_ms = 0, gemm_ms = 0, ssm_ms = 0, routed_ms = 0, d2h_ms = 0;
+            double h2d_ms = 0, pre_gemm_ms = 0, ssm_ms = 0, post_gemm_ms = 0, routed_ms = 0, d2h_ms = 0;
 
             if (n_blocks > 0) {
                 const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank;
                 const uint32_t cap_blocks = std::min<uint32_t>(n_blocks, max_batch_blocks);
                 const uint32_t cap_words = cap_blocks * max_words_per_block;
-                const uint32_t max_ev = max_words_per_block * 6;
                 const uint32_t max_rw = max_words_per_block * 4 + 16;
                 const uint32_t max_rb = max_words_per_block * 2 + 4;
 
@@ -1156,7 +1401,7 @@ int main(int argc, char** argv) {
                 int16_t *d_chunk_in = nullptr, *d_x_seq = nullptr, *d_ln1 = nullptr, *d_xz = nullptr;
                 int16_t *d_xs = nullptr, *d_zs = nullptr, *d_dbc = nullptr, *d_delta = nullptr, *d_dt = nullptr;
                 int16_t *d_gated = nullptr, *d_mout = nullptr, *d_ln2 = nullptr, *d_ffh = nullptr, *d_ffout = nullptr, *d_H = nullptr;
-                RansEvent* d_evs = nullptr;
+                WordRoutedOut* d_word_out = nullptr;
                 BlockStats* d_st = nullptr;
 
                 // Allocate bounded wave workspace ONCE and reuse across all waves
@@ -1179,7 +1424,7 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMalloc(&d_ffh, static_cast<size_t>(cap_words) * 4 * D * sizeof(int16_t)));
                 CUDA_CHECK(cudaMalloc(&d_ffout, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
                 CUDA_CHECK(cudaMalloc(&d_H, static_cast<size_t>(cap_words) * D * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_evs, static_cast<size_t>(cap_blocks) * max_ev * sizeof(RansEvent)));
+                CUDA_CHECK(cudaMalloc(&d_word_out, static_cast<size_t>(cap_words) * sizeof(WordRoutedOut)));
                 CUDA_CHECK(cudaMalloc(&d_rans_out, static_cast<size_t>(cap_blocks) * max_rw * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMalloc(&d_rans_lens, cap_blocks * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMalloc(&d_raw_out, static_cast<size_t>(cap_blocks) * max_rb));
@@ -1239,29 +1484,37 @@ int main(int argc, char** argv) {
                     ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
                     launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, wave_words);
                     ker_residual_bnorm<<<(wave_words + 127) / 128, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
+                    CUDA_CHECK(cudaEventRecord(ev4));
 
-                    ker_routed_encode_warp<<<nb, 32>>>(
-                        dmod.d, d_H, d_words_m, d_offs, d_nws, nb,
-                        max_ev, max_rw, max_rb, d_evs, d_rans_out, d_rans_lens, d_raw_out, d_raw_lens, d_st
+                    // Multi-warp parallel per-word routing & CDF evaluation + per-block rANS packer
+                    uint32_t wpb = std::min<uint32_t>(16U, std::max<uint32_t>(1U, wave_max_nw));
+                    ker_routed_eval_words<<<dim3(nb, wpb), 32>>>(
+                        dmod.d, d_H, d_words_m, d_offs, d_nws, nb, d_word_out
+                    );
+                    ker_pack_rans_blocks<<<(nb + 63U) / 64U, 64U>>>(
+                        d_word_out, d_offs, d_nws, nb,
+                        max_rw, max_rb, d_rans_out, d_rans_lens, d_raw_out, d_raw_lens, d_st
                     );
                     CUDA_CHECK(cudaGetLastError());
-                    CUDA_CHECK(cudaEventRecord(ev4));
+                    CUDA_CHECK(cudaEventRecord(ev5));
 
                     CUDA_CHECK(cudaMemcpy(h_rans_lens.data(), d_rans_lens, nb * sizeof(uint32_t), cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(h_raw_lens.data(), d_raw_lens, nb * sizeof(uint32_t), cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(h_rans_out.data(), d_rans_out, static_cast<size_t>(nb) * max_rw * sizeof(uint32_t), cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(h_raw_out.data(), d_raw_out, static_cast<size_t>(nb) * max_rb, cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, nb * sizeof(BlockStats), cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaEventRecord(ev5));
-                    CUDA_CHECK(cudaEventSynchronize(ev5));
+                    CUDA_CHECK(cudaEventRecord(ev6));
+                    CUDA_CHECK(cudaEventSynchronize(ev6));
 
-                    float t_h2d = 0, t_gemm = 0, t_ssm = 0, t_rout = 0, t_d2h = 0;
+                    float t_h2d = 0, t_pre = 0, t_ssm = 0, t_post = 0, t_rout = 0, t_d2h = 0;
                     CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_gemm, ev1, ev2));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_pre, ev1, ev2));
                     CUDA_CHECK(cudaEventElapsedTime(&t_ssm, ev2, ev3));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_rout, ev3, ev4));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev4, ev5));
-                    h2d_ms += t_h2d; gemm_ms += t_gemm; ssm_ms += t_ssm; routed_ms += t_rout; d2h_ms += t_d2h;
+                    CUDA_CHECK(cudaEventElapsedTime(&t_post, ev3, ev4));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_rout, ev4, ev5));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev5, ev6));
+                    h2d_ms += t_h2d; pre_gemm_ms += t_pre; ssm_ms += t_ssm;
+                    post_gemm_ms += t_post; routed_ms += t_rout; d2h_ms += t_d2h;
 
                     for (uint32_t bi = 0; bi < nb; ++bi) {
                         uint32_t nrw = h_rans_lens[bi];
@@ -1281,7 +1534,7 @@ int main(int argc, char** argv) {
                 cudaFree(d_chunk_in); cudaFree(d_x_seq); cudaFree(d_ln1); cudaFree(d_xz);
                 cudaFree(d_xs); cudaFree(d_zs); cudaFree(d_dbc); cudaFree(d_delta); cudaFree(d_dt);
                 cudaFree(d_gated); cudaFree(d_mout); cudaFree(d_ln2); cudaFree(d_ffh); cudaFree(d_ffout);
-                cudaFree(d_H); cudaFree(d_evs); cudaFree(d_rans_out); cudaFree(d_rans_lens);
+                cudaFree(d_H); cudaFree(d_word_out); cudaFree(d_rans_out); cudaFree(d_rans_lens);
                 cudaFree(d_raw_out); cudaFree(d_raw_lens); cudaFree(d_st);
             }
 
@@ -1290,13 +1543,14 @@ int main(int argc, char** argv) {
             fout.write(reinterpret_cast<const char*>(out_buf.data()), out_buf.size());
 
             double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
-            double gpu_ms = h2d_ms + gemm_ms + ssm_ms + routed_ms + d2h_ms;
+            double gpu_ms = h2d_ms + pre_gemm_ms + ssm_ms + post_gemm_ms + routed_ms + d2h_ms;
             print_json_metrics("gpu-encode", orig_len, out_buf.size(), m.model_file_bytes, gpu_ms, block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
                     "{\"profile\":\"gpu-encode\",\"max_batch_blocks\":%u,\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,"
-                    "\"ssm_scan_ms\":%.3f,\"post_ssm_and_routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
-                    max_batch_blocks, h2d_ms, gemm_ms, ssm_ms, routed_ms, d2h_ms, gpu_ms, wall_ms);
+                    "\"ssm_scan_ms\":%.3f,\"post_ssm_gemm_ms\":%.3f,\"routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,"
+                    "\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                    max_batch_blocks, h2d_ms, pre_gemm_ms, ssm_ms, post_gemm_ms, routed_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else if (mode == "decode") {

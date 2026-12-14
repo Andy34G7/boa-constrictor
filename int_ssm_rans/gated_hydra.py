@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import math
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -183,9 +186,83 @@ def train_gated_hydra(
     return model
 
 
+def select_routing_config(
+    model_cpu: GatedHydraBOA,
+    shifts: dict[str, int],
+    val_raw_bytes: bytes,
+    codec_bin: Path,
+    *,
+    mode: str = "W8A8_bulk",
+    block_bytes: int = 3840,
+    thresholds: tuple[float, ...] = (10.0, 12.0, 14.0, 15.5, 16.0),
+    bpb_budget: float = 0.0,
+    threads: int = 4,
+) -> dict:
+    """
+    Validation-selected routing bitmask + threshold search using the actual deployed C++ codec.
+    Prevents non-float32 / misaligned streams (e.g. raw structured ATLAS) from paying a shortcut
+    flag tax, and skips useless zero/low16 heads on dense continuous floats (CFD, CAMEL).
+    """
+    candidates = [
+        (False, False, False, 16.0),
+        (True, False, False, 16.0),
+        (True, True, False, 16.0),
+    ]
+    for z_on, l16_on in [(False, False), (True, False), (True, True)]:
+        for thr in thresholds:
+            candidates.append((z_on, l16_on, True, thr))
+
+    results = []
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        val_in = td_p / "val.bin"
+        val_in.write_bytes(val_raw_bytes)
+        tmp_ihm = td_p / "cand.ihm"
+        tmp_ihb = td_p / "cand.ihb"
+
+        for z_on, l16_on, byp_on, thr in candidates:
+            im = quantize_hydra_from_torch(
+                model_cpu, mode=mode, msb_first=True,
+                ent_gate_thresh_bits=thr, calib_act_rshift=shifts,
+            )
+            if not z_on:
+                im.has_zero_head = False
+                im.zero_fc1 = im.zero_fc2 = None
+            if not l16_on:
+                im.has_low16_head = False
+                im.low16_fc1 = im.low16_fc2 = None
+            if not byp_on:
+                im.has_ent_gate = False
+                im.gate_fc1 = im.gate_fc2 = None
+            export_int_model(im, tmp_ihm)
+
+            p = subprocess.run(
+                [str(codec_bin), "encode-prefill", str(tmp_ihm), str(val_in), str(tmp_ihb),
+                 "--block-bytes", str(block_bytes), "--threads", str(threads)],
+                capture_output=True, text=True, check=True,
+            )
+            m = json.loads(p.stdout.strip().splitlines()[-1])
+            results.append({
+                "enable_zero": z_on,
+                "enable_low16": l16_on,
+                "enable_bypass": byp_on,
+                "gate_thresh": thr,
+                "comp_bytes": int(m["comp_bytes"]),
+                "bpb": float(m["bpb"]),
+                "head_total": int(sum(m["head_exec"])),
+                "bypass_words": int(m["raw_bypass_words"]),
+            })
+
+    best_bpb = min(r["bpb"] for r in results)
+    eligible = [r for r in results if r["bpb"] <= best_bpb + bpb_budget + 1e-12]
+    chosen = min(eligible, key=lambda r: (r["head_total"], r["comp_bytes"]))
+    chosen["all_candidates"] = results
+    return chosen
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=str, required=True, help="Raw binary float32 dataset")
+    ap.add_argument("--data", type=str, required=True, help="Raw binary dataset")
     ap.add_argument("--out-ihm", type=str, required=True, help="Output .ihm integer model path")
     ap.add_argument("--out-pt", type=str, default=None, help="Optional PyTorch checkpoint save path")
     ap.add_argument("--mode", choices=["W8A16_mixed", "W8A8_bulk"], default="W8A8_bulk")
@@ -196,6 +273,9 @@ def main():
     ap.add_argument("--train-frac", type=float, default=0.8)
     ap.add_argument("--val-frac", type=float, default=0.1)
     ap.add_argument("--gate-thresh", type=float, default=10.0)
+    ap.add_argument("--auto-route", action="store_true", help="Select optimal (zero, low16, bypass, thresh) on val via --codec-bin")
+    ap.add_argument("--codec-bin", type=str, default=None, help="Compiled int_hydra_codec binary for --auto-route")
+    ap.add_argument("--bpb-budget", type=float, default=0.0, help="Allowed bpb slack for faster routing under --auto-route")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -204,8 +284,10 @@ def main():
     n_blk = len(raw) // args.block_bytes
     n_tr = int(n_blk * args.train_frac)
     n_va = int(n_blk * args.val_frac)
-    tr_msb = to_msb_bytes(raw[: n_tr * args.block_bytes])
-    va_msb = to_msb_bytes(raw[n_tr * args.block_bytes : (n_tr + n_va) * args.block_bytes])
+    tr_raw = raw[: n_tr * args.block_bytes]
+    va_raw = raw[n_tr * args.block_bytes : (n_tr + n_va) * args.block_bytes]
+    tr_msb = to_msb_bytes(tr_raw)
+    va_msb = to_msb_bytes(va_raw)
 
     model = train_gated_hydra(
         tr_msb, va_msb,
@@ -217,12 +299,33 @@ def main():
         torch.save(model.state_dict(), args.out_pt)
 
     model_cpu = model.to("cpu").eval()
-    x_cal = torch.from_numpy(tr_msb[: 8 * args.block_bytes].reshape(8, args.block_bytes).astype(np.int64))
+    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * args.block_bytes)].reshape(-1, args.block_bytes).astype(np.int64))
     shifts = calibrate_act_rshifts(model_cpu, x_cal)
+
+    z_on, l16_on, byp_on, thr = True, True, True, args.gate_thresh
+    if args.auto_route:
+        if not args.codec_bin:
+            raise ValueError("--auto-route requires --codec-bin pointing to compiled int_hydra_codec")
+        sel = select_routing_config(
+            model_cpu, shifts, va_raw.tobytes(), Path(args.codec_bin),
+            mode=args.mode, block_bytes=args.block_bytes, bpb_budget=args.bpb_budget,
+        )
+        z_on, l16_on, byp_on, thr = sel["enable_zero"], sel["enable_low16"], sel["enable_bypass"], sel["gate_thresh"]
+        print(f"[auto-route] Selected zero={z_on} low16={l16_on} bypass={byp_on} thr={thr} (val_bpb={sel['bpb']:.4f}, heads={sel['head_total']:,})")
+
     im = quantize_hydra_from_torch(
         model_cpu, mode=args.mode, msb_first=True,
-        ent_gate_thresh_bits=args.gate_thresh, calib_act_rshift=shifts,
+        ent_gate_thresh_bits=thr, calib_act_rshift=shifts,
     )
+    if not z_on:
+        im.has_zero_head = False
+        im.zero_fc1 = im.zero_fc2 = None
+    if not l16_on:
+        im.has_low16_head = False
+        im.low16_fc1 = im.low16_fc2 = None
+    if not byp_on:
+        im.has_ent_gate = False
+        im.gate_fc1 = im.gate_fc2 = None
     export_int_model(im, Path(args.out_ihm))
     print(f"Exported {args.mode} integer model -> {args.out_ihm}")
 
