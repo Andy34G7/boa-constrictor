@@ -101,8 +101,15 @@ def run_gpu_parity_and_bench(
         epochs=epochs, batch_size=16, seed=42, device="cuda",
     )
     model_cpu = model.to("cpu").eval()
-    x_cal = torch.from_numpy(tr_msb[: 8 * block_bytes].reshape(8, block_bytes).astype(np.int64))
+    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * block_bytes)].reshape(-1, block_bytes).astype(np.int64))
     shifts = calibrate_act_rshifts(model_cpu, x_cal)
+
+    def parse_json_line(text: str, prefix: str = "{") -> dict:
+        for line in reversed(text.strip().splitlines()):
+            s = line.strip()
+            if s.startswith(prefix) and s.endswith("}"):
+                return json.loads(s)
+        raise RuntimeError(f"Expected JSON line starting with {prefix!r}, got:\n{text}")
 
     ihm_paths = {}
     for mode in ["W8A16_mixed", "W8A8_bulk"]:
@@ -169,14 +176,14 @@ def run_gpu_parity_and_bench(
                 [str(gpu_bin), "decode", str(ihm_path), str(gpu_ihb), str(gpu_dec_from_cpu), "--profile"],
                 capture_output=True, text=True, check=True,
             )
-            enc_runs.append({"metrics": json.loads(re.stdout.strip()), "profile": json.loads(re.stderr.strip())})
-            dec_runs.append({"metrics": json.loads(rd.stdout.strip()), "profile": json.loads(rd.stderr.strip())})
+            enc_runs.append({"metrics": parse_json_line(re.stdout), "profile": parse_json_line(re.stderr, '{"profile":')})
+            dec_runs.append({"metrics": parse_json_line(rd.stdout), "profile": parse_json_line(rd.stderr, '{"profile":')})
 
         mode_results[mode] = {
             "cpu_gpu_ihb_bit_identical": True,
             "cpu_to_gpu_exact": True,
             "gpu_to_cpu_exact": True,
-            "cpu_encode_metrics": json.loads(r_cpu_enc.stdout.strip()),
+            "cpu_encode_metrics": parse_json_line(r_cpu_enc.stdout),
             "gpu_encode_runs_5MB": enc_runs,
             "gpu_decode_runs_5MB": dec_runs,
         }
@@ -204,8 +211,8 @@ def run_gpu_parity_and_bench(
         "heldout_10pct_modes": mode_results,
         "full_50MB_W8A8_bulk_diagnostic": {
             "note": "Full 50 MB throughput/VRAM test (includes 80% training split; use heldout_10pct_modes for generalization ratio)",
-            "encode": {"metrics": json.loads(re_full.stdout.strip()), "profile": json.loads(re_full.stderr.strip())},
-            "decode": {"metrics": json.loads(rd_full.stdout.strip()), "profile": json.loads(rd_full.stderr.strip())},
+            "encode": {"metrics": parse_json_line(re_full.stdout), "profile": parse_json_line(re_full.stderr, '{"profile":')},
+            "decode": {"metrics": parse_json_line(rd_full.stdout), "profile": parse_json_line(rd_full.stderr, '{"profile":')},
             "roundtrip_exact": True,
         },
     }

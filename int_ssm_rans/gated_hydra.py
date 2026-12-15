@@ -200,9 +200,19 @@ def select_routing_config(
 ) -> dict:
     """
     Validation-selected routing bitmask + threshold search using the actual deployed C++ codec.
-    Prevents non-float32 / misaligned streams (e.g. raw structured ATLAS) from paying a shortcut
-    flag tax, and skips useless zero/low16 heads on dense continuous floats (CFD, CAMEL).
+    Uses an exact compressed-byte budget and a total compute-cost metric accounting for BOTH
+    256-way byte heads and auxiliary routing MLPs/binary CDF builds (tie-breaking toward simpler
+    bitmasks), preventing misaligned streams (ATLAS) from paying a flag tax and preventing dense
+    continuous streams (CFD, CAMEL) from enabling useless zero/low16 heads.
     """
+    if bpb_budget < 0.0:
+        raise ValueError(f"bpb_budget must be >= 0, got {bpb_budget}")
+    if len(val_raw_bytes) == 0:
+        raise ValueError("val_raw_bytes must be non-empty")
+
+    codec_exe = str(Path(codec_bin).resolve())
+    D = int(model_cpu.d_model)
+
     candidates = [
         (False, False, False, 16.0),
         (True, False, False, 16.0),
@@ -237,25 +247,53 @@ def select_routing_config(
             export_int_model(im, tmp_ihm)
 
             p = subprocess.run(
-                [str(codec_bin), "encode-prefill", str(tmp_ihm), str(val_in), str(tmp_ihb),
+                [codec_exe, "encode-prefill", str(tmp_ihm), str(val_in), str(tmp_ihb),
                  "--block-bytes", str(block_bytes), "--threads", str(threads)],
                 capture_output=True, text=True, check=True,
             )
             m = json.loads(p.stdout.strip().splitlines()[-1])
+            he = m["head_exec"]
+            z_evals = int(m["zero_hits"] + m["zero_misses"]) if z_on else 0
+            l16_evals = int(m["low16_hits"] + m["low16_misses"]) if l16_on else 0
+            gate_evals = int(he[1] - m["low16_hits"]) if byp_on else 0
+
+            # Total compute cost proxy: exact MACs + CDF work across byte heads AND auxiliary routing heads
+            head_work = (
+                he[0] * (1 * D * D + 256 * D + 4096)
+                + he[1] * (2 * D * D + 256 * D + 4096)
+                + he[2] * (3 * D * D + 256 * D + 4096)
+                + he[3] * (4 * D * D + 256 * D + 4096)
+            )
+            aux_work = (
+                z_evals * (1 * D * D + 2 * D + 32)
+                + l16_evals * (3 * D * D + 2 * D + 32)
+                + gate_evals * (3 * D * D + 1 * D)
+            )
+            comp_bytes = int(m["comp_bytes"])
             results.append({
                 "enable_zero": z_on,
                 "enable_low16": l16_on,
                 "enable_bypass": byp_on,
                 "gate_thresh": thr,
-                "comp_bytes": int(m["comp_bytes"]),
+                "comp_bytes": comp_bytes,
+                "exact_bpb": 8.0 * comp_bytes / len(val_raw_bytes),
                 "bpb": float(m["bpb"]),
-                "head_total": int(sum(m["head_exec"])),
+                "head_total": int(sum(he)),
+                "aux_evals": z_evals + l16_evals + gate_evals,
+                "cdf_builds": int(m["cdf_builds"]),
+                "total_work": int(head_work + aux_work),
+                "n_flags_enabled": int(z_on) + int(l16_on) + int(byp_on),
                 "bypass_words": int(m["raw_bypass_words"]),
             })
 
-    best_bpb = min(r["bpb"] for r in results)
-    eligible = [r for r in results if r["bpb"] <= best_bpb + bpb_budget + 1e-12]
-    chosen = min(eligible, key=lambda r: (r["head_total"], r["comp_bytes"]))
+    best_bytes = min(r["comp_bytes"] for r in results)
+    max_bytes = best_bytes + int(math.floor(bpb_budget * len(val_raw_bytes) / 8.0 + 1e-12))
+    eligible = [r for r in results if r["comp_bytes"] <= max_bytes]
+    chosen_ref = min(
+        eligible,
+        key=lambda r: (r["total_work"], r["n_flags_enabled"], r["comp_bytes"]),
+    )
+    chosen = dict(chosen_ref)  # Shallow copy so attaching all_candidates has no circular reference
     chosen["all_candidates"] = results
     return chosen
 

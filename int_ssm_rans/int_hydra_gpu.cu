@@ -842,6 +842,7 @@ __global__ void ker_routed_eval_words(
             rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s0]),
                                   static_cast<uint16_t>(u_buf.cdfw.cdf[s0 + 1] - u_buf.cdfw.cdf[s0])};
         }
+        __syncwarp(); // Guard union reuse (u_buf.cdfw -> u_buf.lin) at D=256
 
         // 2) Zero-word shortcut
         if (m.has_zero_head && w[0] == 0) {
@@ -874,6 +875,7 @@ __global__ void ker_routed_eval_words(
             rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s1]),
                                   static_cast<uint16_t>(u_buf.cdfw.cdf[s1 + 1] - u_buf.cdfw.cdf[s1])};
         }
+        __syncwarp(); // Guard union reuse (u_buf.cdfw -> u_buf.lin.inp) at D=256
 
         // Prepare shared [H, emb(w0), emb(w1)] once for low16_head & ent_gate
         if (m.has_low16_head || m.has_ent_gate) {
@@ -941,6 +943,7 @@ __global__ void ker_routed_eval_words(
             rec.ev[rec.n_ev++] = {static_cast<uint16_t>(u_buf.cdfw.cdf[s2]),
                                   static_cast<uint16_t>(u_buf.cdfw.cdf[s2 + 1] - u_buf.cdfw.cdf[s2])};
         }
+        __syncwarp(); // Guard union reuse (u_buf.cdfw -> u_buf.lin.inp) at D=256
         warp_eval_head(3, w);
         if (lane == 0) {
             rec.head_mask |= 8U;
@@ -950,6 +953,7 @@ __global__ void ker_routed_eval_words(
                                   static_cast<uint16_t>(u_buf.cdfw.cdf[s3 + 1] - u_buf.cdfw.cdf[s3])};
             d_word_out[widx] = rec;
         }
+        __syncwarp();
     }
 }
 
@@ -1407,12 +1411,16 @@ int main(int argc, char** argv) {
     std::string out_path = argv[4];
     uint32_t block_bytes = 3840;
     uint32_t max_batch_blocks = 512; // ~1.97 MB/wave -> ~1.6 GiB VRAM peak on T4 even for 50 MB+ files
+    bool user_set_max_batch = false;
     bool profile = false;
 
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--block-bytes" && i + 1 < argc) block_bytes = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (a == "--max-batch-blocks" && i + 1 < argc) max_batch_blocks = std::max<uint32_t>(1U, static_cast<uint32_t>(std::stoul(argv[++i])));
+        else if (a == "--max-batch-blocks" && i + 1 < argc) {
+            max_batch_blocks = std::max<uint32_t>(1U, static_cast<uint32_t>(std::stoul(argv[++i])));
+            user_set_max_batch = true;
+        }
         else if (a == "--profile") profile = true;
     }
 
@@ -1445,8 +1453,12 @@ int main(int argc, char** argv) {
             }
             uint64_t orig_len = in_sz;
             uint32_t tail_len = static_cast<uint32_t>(orig_len % m.K);
-            size_t body_len = orig_len - tail_len;
-            uint32_t n_blocks = static_cast<uint32_t>((body_len + block_bytes - 1) / block_bytes);
+            uint64_t body_len = orig_len - tail_len;
+            uint64_t n_blocks_u64 = (body_len == 0ULL) ? 0ULL : ((body_len + block_bytes - 1ULL) / block_bytes);
+            if (n_blocks_u64 > static_cast<uint64_t>(UINT32_MAX)) {
+                throw std::runtime_error("Input exceeds IHB1 32-bit block count limit");
+            }
+            uint32_t n_blocks = static_cast<uint32_t>(n_blocks_u64);
 
             std::vector<uint8_t> out_buf;
             const uint8_t magic_ihb[4] = {'I', 'H', 'B', '1'};
@@ -1464,7 +1476,12 @@ int main(int argc, char** argv) {
             if (n_blocks > 0) {
                 const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank;
                 const uint32_t cap_blocks = std::min<uint32_t>(n_blocks, max_batch_blocks);
-                const uint32_t cap_words = cap_blocks * max_words_per_block;
+                const uint64_t cap_words_u64 = static_cast<uint64_t>(cap_blocks) * max_words_per_block;
+                if (cap_words_u64 > static_cast<uint64_t>(UINT32_MAX) ||
+                    cap_words_u64 * static_cast<uint64_t>(R) > static_cast<uint64_t>(UINT32_MAX)) {
+                    throw std::runtime_error("Wave batch exceeds 32-bit kernel index limit; reduce --max-batch-blocks");
+                }
+                const uint32_t cap_words = static_cast<uint32_t>(cap_words_u64);
                 const uint32_t max_rw = max_words_per_block * 4 + 16;
                 const uint32_t max_rb = max_words_per_block * 2 + 4;
 
@@ -1540,7 +1557,7 @@ int main(int argc, char** argv) {
                     launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, wave_words);
                     ker_conv1d_silu_prefill<<<dim3(nb, wave_max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, nb, d_xs, d_zs);
                     launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, wave_words);
-                    ker_extract_delta<<<(wave_words * R + 255) / 256, 256>>>(d_dbc, d_delta, wave_words, R, R + 2 * N);
+                    ker_extract_delta<<<(static_cast<size_t>(wave_words) * R + 255U) / 256U, 256U>>>(d_dbc, d_delta, wave_words, R, R + 2 * N);
                     launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, wave_words);
                     CUDA_CHECK(cudaEventRecord(ev2));
 
@@ -1634,26 +1651,25 @@ int main(int argc, char** argv) {
 
             BlockStats tot{};
             double h2d_ms = 0, dec_ms = 0, d2h_ms = 0;
+            const uint32_t dec_batch_blocks = user_set_max_batch ? max_batch_blocks : 4096U;
 
             if (h.n_blocks > 0) {
-                std::vector<uint64_t> blk_word_offs(h.n_blocks);
-                std::vector<uint32_t> blk_nwords(h.n_blocks);
-                std::vector<uint64_t> rans_offs(h.n_blocks), raw_offs(h.n_blocks);
-                std::vector<uint32_t> rans_lens(h.n_blocks), raw_lens(h.n_blocks);
-                std::vector<uint32_t> flat_rans;
-                std::vector<uint8_t> flat_raw;
-                uint64_t total_words = 0;
+                const uint32_t cap_blocks = std::min<uint32_t>(h.n_blocks, dec_batch_blocks);
 
-                for (uint32_t b = 0; b < h.n_blocks; ++b) {
-                    blk_word_offs[b] = total_words;
-                    blk_nwords[b] = h.blocks[b].n_words;
-                    total_words += h.blocks[b].n_words;
-                    rans_offs[b] = static_cast<uint64_t>(flat_rans.size());
-                    rans_lens[b] = static_cast<uint32_t>(h.blocks[b].rans_words.size());
-                    flat_rans.insert(flat_rans.end(), h.blocks[b].rans_words.begin(), h.blocks[b].rans_words.end());
-                    raw_offs[b] = static_cast<uint64_t>(flat_raw.size());
-                    raw_lens[b] = static_cast<uint32_t>(h.blocks[b].raw_bytes.size());
-                    flat_raw.insert(flat_raw.end(), h.blocks[b].raw_bytes.begin(), h.blocks[b].raw_bytes.end());
+                // Pre-scan wave sizes so device workspace is allocated ONCE with strictly bounded VRAM
+                size_t max_wave_words = 0, max_wave_rans = 0, max_wave_raw = 0;
+                for (uint32_t b0 = 0; b0 < h.n_blocks; b0 += cap_blocks) {
+                    uint32_t nb = std::min<uint32_t>(cap_blocks, h.n_blocks - b0);
+                    size_t ww = 0, wr = 0, wrb = 0;
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        const auto& blk = h.blocks[b0 + bi];
+                        ww += blk.n_words;
+                        wr += blk.rans_words.size();
+                        wrb += blk.raw_bytes.size();
+                    }
+                    if (ww > max_wave_words) max_wave_words = ww;
+                    if (wr > max_wave_rans) max_wave_rans = wr;
+                    if (wrb > max_wave_raw) max_wave_raw = wrb;
                 }
 
                 uint64_t *d_wo = nullptr, *d_ro = nullptr, *d_rawo = nullptr;
@@ -1664,64 +1680,93 @@ int main(int argc, char** argv) {
                 int* d_ok = nullptr;
                 BlockStats* d_st = nullptr;
 
-                CUDA_CHECK(cudaMalloc(&d_wo, h.n_blocks * sizeof(uint64_t)));
-                CUDA_CHECK(cudaMalloc(&d_nw, h.n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_ri, std::max<size_t>(1, flat_rans.size()) * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_ro, h.n_blocks * sizeof(uint64_t)));
-                CUDA_CHECK(cudaMalloc(&d_rl, h.n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_rawi, std::max<size_t>(1, flat_raw.size())));
-                CUDA_CHECK(cudaMalloc(&d_rawo, h.n_blocks * sizeof(uint64_t)));
-                CUDA_CHECK(cudaMalloc(&d_rawl, h.n_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(h.n_blocks) * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(h.n_blocks) * m.d_inner * m.d_state * sizeof(int32_t)));
-                CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(total_words) * 4));
-                CUDA_CHECK(cudaMalloc(&d_ok, h.n_blocks * sizeof(int)));
-                CUDA_CHECK(cudaMalloc(&d_st, h.n_blocks * sizeof(BlockStats)));
+                CUDA_CHECK(cudaMalloc(&d_wo, cap_blocks * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMalloc(&d_nw, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_ri, std::max<size_t>(1, max_wave_rans) * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_ro, cap_blocks * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMalloc(&d_rl, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_rawi, std::max<size_t>(1, max_wave_raw)));
+                CUDA_CHECK(cudaMalloc(&d_rawo, cap_blocks * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMalloc(&d_rawl, cap_blocks * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(cap_blocks) * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(cap_blocks) * m.d_inner * m.d_state * sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&d_out, std::max<size_t>(1, max_wave_words) * 4));
+                CUDA_CHECK(cudaMalloc(&d_ok, cap_blocks * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_st, cap_blocks * sizeof(BlockStats)));
 
-                // Preallocate host outputs before CUDA event timing
-                std::vector<int> h_ok(h.n_blocks, 0);
-                std::vector<BlockStats> h_st(h.n_blocks);
+                // Preallocate host scratch buffers BEFORE CUDA event timing
+                std::vector<uint64_t> blk_word_offs(cap_blocks), rans_offs(cap_blocks), raw_offs(cap_blocks);
+                std::vector<uint32_t> blk_nwords(cap_blocks), rans_lens(cap_blocks), raw_lens(cap_blocks);
+                std::vector<uint32_t> flat_rans;
+                std::vector<uint8_t> flat_raw;
+                flat_rans.reserve(max_wave_rans);
+                flat_raw.reserve(max_wave_raw);
+                std::vector<int> h_ok(cap_blocks, 0);
+                std::vector<BlockStats> h_st(cap_blocks);
 
-                CUDA_CHECK(cudaEventRecord(ev0));
-                CUDA_CHECK(cudaMemcpy(d_wo, blk_word_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_nw, blk_nwords.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                if (!flat_rans.empty()) CUDA_CHECK(cudaMemcpy(d_ri, flat_rans.data(), flat_rans.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_ro, rans_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_rl, rans_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                if (!flat_raw.empty()) CUDA_CHECK(cudaMemcpy(d_rawi, flat_raw.data(), flat_raw.size(), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_rawo, raw_offs.data(), h.n_blocks * sizeof(uint64_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(d_rawl, raw_lens.data(), h.n_blocks * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaEventRecord(ev1));
+                size_t out_byte_cursor = 0;
+                for (uint32_t b0 = 0; b0 < h.n_blocks; b0 += cap_blocks) {
+                    uint32_t nb = std::min<uint32_t>(cap_blocks, h.n_blocks - b0);
+                    flat_rans.clear();
+                    flat_raw.clear();
+                    uint64_t wave_words = 0;
 
-                if (m.d_model <= 64U && m.d_inner <= 128U) {
-                    ker_routed_decode_warp<64U, 128U><<<h.n_blocks, 32>>>(
-                        dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
-                        h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
-                    );
-                } else {
-                    ker_routed_decode_warp<256U, 256U><<<h.n_blocks, 32>>>(
-                        dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
-                        h.n_blocks, d_conv_st, d_ssm_st, d_out, d_ok, d_st
-                    );
-                }
-                CUDA_CHECK(cudaGetLastError());
-                CUDA_CHECK(cudaEventRecord(ev2));
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        const auto& blk = h.blocks[b0 + bi];
+                        blk_word_offs[bi] = wave_words;
+                        blk_nwords[bi] = blk.n_words;
+                        wave_words += blk.n_words;
+                        rans_offs[bi] = static_cast<uint64_t>(flat_rans.size());
+                        rans_lens[bi] = static_cast<uint32_t>(blk.rans_words.size());
+                        flat_rans.insert(flat_rans.end(), blk.rans_words.begin(), blk.rans_words.end());
+                        raw_offs[bi] = static_cast<uint64_t>(flat_raw.size());
+                        raw_lens[bi] = static_cast<uint32_t>(blk.raw_bytes.size());
+                        flat_raw.insert(flat_raw.end(), blk.raw_bytes.begin(), blk.raw_bytes.end());
+                    }
 
-                CUDA_CHECK(cudaMemcpy(out_buf.data(), d_out, static_cast<size_t>(total_words) * 4, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_ok.data(), d_ok, h.n_blocks * sizeof(int), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, h.n_blocks * sizeof(BlockStats), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaEventRecord(ev3));
-                CUDA_CHECK(cudaEventSynchronize(ev3));
+                    CUDA_CHECK(cudaEventRecord(ev0));
+                    CUDA_CHECK(cudaMemcpy(d_wo, blk_word_offs.data(), nb * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_nw, blk_nwords.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    if (!flat_rans.empty()) CUDA_CHECK(cudaMemcpy(d_ri, flat_rans.data(), flat_rans.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_ro, rans_offs.data(), nb * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_rl, rans_lens.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    if (!flat_raw.empty()) CUDA_CHECK(cudaMemcpy(d_rawi, flat_raw.data(), flat_raw.size(), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_rawo, raw_offs.data(), nb * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_rawl, raw_lens.data(), nb * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaEventRecord(ev1));
 
-                float t_h2d = 0, t_dec = 0, t_d2h = 0;
-                CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
-                CUDA_CHECK(cudaEventElapsedTime(&t_dec, ev1, ev2));
-                CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev2, ev3));
-                h2d_ms = t_h2d; dec_ms = t_dec; d2h_ms = t_d2h;
+                    if (m.d_model <= 64U && m.d_inner <= 128U) {
+                        ker_routed_decode_warp<64U, 128U><<<nb, 32>>>(
+                            dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                            nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                        );
+                    } else {
+                        ker_routed_decode_warp<256U, 256U><<<nb, 32>>>(
+                            dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                            nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                        );
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(ev2));
 
-                for (uint32_t b = 0; b < h.n_blocks; ++b) {
-                    if (!h_ok[b]) throw std::runtime_error("GPU decode failed or state/cursor mismatch in block " + std::to_string(b));
-                    tot.add(h_st[b]);
+                    size_t wave_out_bytes = static_cast<size_t>(wave_words) * 4;
+                    CUDA_CHECK(cudaMemcpy(out_buf.data() + out_byte_cursor, d_out, wave_out_bytes, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_ok.data(), d_ok, nb * sizeof(int), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(h_st.data(), d_st, nb * sizeof(BlockStats), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaEventRecord(ev3));
+                    CUDA_CHECK(cudaEventSynchronize(ev3));
+
+                    float t_h2d = 0, t_dec = 0, t_d2h = 0;
+                    CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_dec, ev1, ev2));
+                    CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev2, ev3));
+                    h2d_ms += t_h2d; dec_ms += t_dec; d2h_ms += t_d2h;
+
+                    for (uint32_t bi = 0; bi < nb; ++bi) {
+                        if (!h_ok[bi]) throw std::runtime_error("GPU decode failed or state/cursor mismatch in block " + std::to_string(b0 + bi));
+                        tot.add(h_st[bi]);
+                    }
+                    out_byte_cursor += wave_out_bytes;
                 }
 
                 cudaFree(d_wo); cudaFree(d_nw); cudaFree(d_ri); cudaFree(d_ro); cudaFree(d_rl);
@@ -1738,8 +1783,8 @@ int main(int argc, char** argv) {
             print_json_metrics("gpu-decode", h.orig_len, in_buf.size(), m.model_file_bytes, gpu_ms, h.block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
-                    "{\"profile\":\"gpu-decode\",\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
-                    h2d_ms, dec_ms, d2h_ms, gpu_ms, wall_ms);
+                    "{\"profile\":\"gpu-decode\",\"max_batch_blocks\":%u,\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                    dec_batch_blocks, h2d_ms, dec_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else {
