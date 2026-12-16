@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-Golden CPU Verification Suite for int_ssm_rans (IHM1 / IHB1):
+Golden CPU Verification Suite for int_ssm_rans (IHM1 / IHB2):
 - Compiles int_hydra_codec.cpp with both -O3 and -fsanitize=undefined -fno-sanitize-recover=all
 - Exercises empty/1/2/3/4B tails, +0/-0/subnormal/exp1/Inf/NaN, real reached threshold tie,
-  truncated & corrupted payload rejection
+  IHB2 IEEE CRC32 integrity checks (raw side-stream, literal tail, CRC header, rANS payload, truncation),
+  legacy IHB1 decode compatibility, and D=128/256 width scaling under UBSan
 - Verifies bit-exact Python == C++ event traces, prefill == stream frames,
   B=1 == B=8 (shuffled) == B=32 parity, and suffix-mutation causality.
 """
 
 import copy
 import json
+import struct
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -122,7 +125,11 @@ def main():
             inp.write_bytes(payload)
             _, out_e, _ = run_cli(cli_ubsan, ["encode-prefill", str(ihm_p), str(inp), str(pre), "--block-bytes", "64", "--dump-trace", str(tr_e)])
             run_cli(cli_ubsan, ["encode-stream", str(ihm_p), str(inp), str(strm), "--block-bytes", "64"])
-            assert pre.read_bytes() == strm.read_bytes()
+            pre_bytes = pre.read_bytes()
+            assert pre_bytes == strm.read_bytes()
+            assert pre_bytes[:4] == b"IHB2"
+            hdr_crc = struct.unpack_from("<I", pre_bytes, 20)[0]
+            assert hdr_crc == (zlib.crc32(payload) & 0xFFFFFFFF), f"CRC32 header mismatch on {label}"
             run_cli(cli_ubsan, ["decode", str(ihm_p), str(pre), str(dec), "--dump-trace", str(tr_d)])
             assert dec.read_bytes() == payload
             assert tr_e.read_bytes() == tr_d.read_bytes()
@@ -139,14 +146,67 @@ def main():
         assert json.loads(out_t0)["raw_bypass_words"] - json.loads(out_t1)["raw_bypass_words"] == exact_ties
         print(f"[PASS] All 7 UBSan fixtures + real threshold-tie check ({exact_ties} exact ties flipped)")
 
-        # Truncation & corruption rejection
+        # Targeted IHB2 CRC32 & truncation rejection:
+        #   - 1-bit flip in raw bypass side-stream (last byte of rich_384B, previously invisible to rANS!)
+        #   - 1-bit flip in literal tail byte (offset 36 in rich_387B_tail3, previously invisible to rANS!)
+        #   - 1-bit flip in header orig_crc32 field (offset 20)
+        #   - 1-bit flip in rANS payload & truncated streams
         good = (tmp / "rich_384B.pre").read_bytes()
-        for bad in [good[:-1], good[:-16], good[:-8] + bytes([good[-8] ^ 0xFF]) + good[-7:]]:
-            bp = tmp / "bad.ihb"
+        good_t3 = (tmp / "rich_387B_tail3.pre").read_bytes()
+        assert json.loads(out_t0)["raw_side_bytes"] > 0
+
+        def flip_bit(buf: bytes, idx: int, mask: int = 0x01) -> bytes:
+            b = bytearray(buf)
+            b[idx] ^= mask
+            return bytes(b)
+
+        corruption_cases = [
+            ("trunc_1B", good[:-1], "EOF"),
+            ("trunc_16B", good[:-16], "EOF"),
+            ("raw_side_stream_1bit", flip_bit(good, len(good) - 1, 0x01), "CRC32"),
+            ("literal_tail_1bit", flip_bit(good_t3, 36, 0x01), "CRC32"),
+            ("header_crc32_1bit", flip_bit(good, 20, 0x01), "CRC32"),
+            ("rans_payload_1bit", flip_bit(good, 52, 0x01), ""),
+        ]
+        for clabel, bad, expect_sub in corruption_cases:
+            bp = tmp / f"bad_{clabel}.ihb"
             bp.write_bytes(bad)
-            rc, _, _ = run_cli(cli_ubsan, ["decode", str(ihm_p), str(bp), str(tmp / "bad.out")], expect_ok=False)
-            assert rc != 0
-        print("[PASS] Truncated & corrupted container payloads cleanly rejected under UBSan")
+            rc, _, err = run_cli(cli_ubsan, ["decode", str(ihm_p), str(bp), str(tmp / "bad.out")], expect_ok=False)
+            assert rc != 0, f"Corruption case {clabel} was NOT rejected!"
+            if expect_sub:
+                assert expect_sub in err, f"Case {clabel} expected '{expect_sub}' in stderr, got: {err}"
+
+        # Legacy IHB1 backwards-compatible decode (strip 4-byte orig_crc32 and restore IHB1 magic)
+        legacy_ihb1 = b"IHB1" + good_t3[4:20] + good_t3[24:]
+        leg_p, leg_out = tmp / "legacy.ihb1", tmp / "legacy.out"
+        leg_p.write_bytes(legacy_ihb1)
+        run_cli(cli_ubsan, ["decode", str(ihm_p), str(leg_p), str(leg_out)])
+        assert leg_out.read_bytes() == fix_bytes + b"\x11\x22\x33"
+        print("[PASS] IHB2 CRC32 catches 1-bit flips in raw side-stream, literal tail, CRC header & rANS; legacy IHB1 decodes cleanly")
+
+        # Width-scaling check (D=128 ED=256 and D=256 ED=512) under UBSan
+        for d_wide in (128, 256):
+            torch.manual_seed(100 + d_wide)
+            m_wide = HydraBOA(d_model=d_wide, num_layers=1, vocab_size=256, K=4)
+            m_wide.eval()
+            x_wcal = torch.from_numpy(np.frombuffer(fix_bytes[:256], dtype=np.uint8).reshape(4, 64).astype(np.int64))
+            w_shifts = calibrate_act_rshifts(m_wide, x_wcal)
+            for wmode in ("W8A16_mixed", "W8A8_bulk"):
+                wim = quantize_hydra_from_torch(
+                    m_wide, mode=wmode, msb_first=True,
+                    calib_act_rshift=(w_shifts if wmode == "W8A8_bulk" else None),
+                )
+                wihm = tmp / f"wide_d{d_wide}_{wmode}.ihm"
+                export_int_model(wim, wihm)
+                wpre, wstr, wdec, wtr = [tmp / f"wide_d{d_wide}_{wmode}.{ext}" for ext in ["pre", "str", "out", "tr"]]
+                run_cli(cli_ubsan, ["encode-prefill", str(wihm), str(tmp / "rich_384B.in"), str(wpre), "--block-bytes", "64", "--dump-trace", str(wtr)])
+                run_cli(cli_ubsan, ["encode-stream", str(wihm), str(tmp / "rich_384B.in"), str(wstr), "--block-bytes", "64"])
+                assert wpre.read_bytes() == wstr.read_bytes()
+                run_cli(cli_ubsan, ["decode", str(wihm), str(wpre), str(wdec)])
+                assert wdec.read_bytes() == fix_bytes
+                py_wtr, _ = python_build_event_trace(wim, fix_bytes, block_bytes=64)
+                assert py_wtr == wtr.read_bytes()
+        print("[PASS] Width-scaling UBSan parity: D=128 (ED=256) & D=256 (ED=512) W8A16/W8A8 prefill==stream==Python==C++")
 
         # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():

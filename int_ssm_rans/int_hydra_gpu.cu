@@ -1,5 +1,5 @@
-// Bit-Exact CUDA GPU Port of Integer-Deterministic HydraBOA + 16-bit rANS Codec (IHM1 / IHB1)
-// Shares frozen integer arithmetic, IHM1 loader, and IHB1 container format with int_hydra_codec.cpp
+// Bit-Exact CUDA GPU Port of Integer-Deterministic HydraBOA + 16-bit rANS Codec (IHM1 / IHB2)
+// Shares frozen integer arithmetic, IHM1 loader, and IHB2/IHB1 container format with int_hydra_codec.cpp
 // via int_hydra_common.hpp.
 //
 // Guarantees bit-for-bit identical compressed .ihb streams and reconstructed bytes between
@@ -1456,15 +1456,17 @@ int main(int argc, char** argv) {
             uint64_t body_len = orig_len - tail_len;
             uint64_t n_blocks_u64 = (body_len == 0ULL) ? 0ULL : ((body_len + block_bytes - 1ULL) / block_bytes);
             if (n_blocks_u64 > static_cast<uint64_t>(UINT32_MAX)) {
-                throw std::runtime_error("Input exceeds IHB1 32-bit block count limit");
+                throw std::runtime_error("Input exceeds IHB2 32-bit block count limit");
             }
             uint32_t n_blocks = static_cast<uint32_t>(n_blocks_u64);
 
             std::vector<uint8_t> out_buf;
-            const uint8_t magic_ihb[4] = {'I', 'H', 'B', '1'};
+            const uint8_t magic_ihb[4] = {'I', 'H', 'B', '2'};
+            uint32_t orig_crc32 = crc32_ieee(in_buf.data(), in_buf.size());
             out_buf.insert(out_buf.end(), magic_ihb, magic_ihb + 4);
             append_le64(out_buf, m.model_hash);
             append_le64(out_buf, orig_len);
+            append_le32(out_buf, orig_crc32);
             append_le32(out_buf, block_bytes);
             append_le32(out_buf, n_blocks);
             append_le32(out_buf, tail_len);
@@ -1645,7 +1647,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         } else if (mode == "decode") {
-            DecodedContainerHeader h = parse_ihb1_container(m, in_buf);
+            DecodedContainerHeader h = parse_ihb_container(m, in_buf);
             std::vector<uint8_t> out_buf(h.orig_len);
             if (h.tail_len > 0) std::memcpy(out_buf.data() + (h.orig_len - h.tail_len), h.tail.data(), h.tail_len);
 
@@ -1740,8 +1742,13 @@ int main(int argc, char** argv) {
                             dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                             nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
                         );
+                    } else if (m.d_model <= 128U && m.d_inner <= 256U) {
+                        ker_routed_decode_warp<128U, 256U><<<nb, 32>>>(
+                            dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
+                            nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
+                        );
                     } else {
-                        ker_routed_decode_warp<256U, 256U><<<nb, 32>>>(
+                        ker_routed_decode_warp<256U, 512U><<<nb, 32>>>(
                             dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                             nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
                         );
@@ -1772,6 +1779,13 @@ int main(int argc, char** argv) {
                 cudaFree(d_wo); cudaFree(d_nw); cudaFree(d_ri); cudaFree(d_ro); cudaFree(d_rl);
                 cudaFree(d_rawi); cudaFree(d_rawo); cudaFree(d_rawl); cudaFree(d_conv_st);
                 cudaFree(d_ssm_st); cudaFree(d_out); cudaFree(d_ok); cudaFree(d_st);
+            }
+
+            if (h.has_crc32) {
+                uint32_t got_crc = crc32_ieee(out_buf.data(), out_buf.size());
+                if (got_crc != h.orig_crc32) {
+                    throw std::runtime_error("IHB2 CRC32 mismatch (corrupted raw side-stream, tail, or payload)");
+                }
             }
 
             std::ofstream fout(out_path, std::ios::binary);

@@ -1,6 +1,6 @@
 #pragma once
-// Shared Frozen Integer Arithmetic, IHM1 Model Loader, IHB1 Container I/O,
-// Cumulative 16-bit CDF, and 16-bit rANS Primitives.
+// Shared Frozen Integer Arithmetic, IHM1 Model Loader, IHB2/IHB1 Container I/O,
+// CRC32 Integrity Check, Cumulative 16-bit CDF, and 16-bit rANS Primitives.
 //
 // Single source of truth for BOTH:
 //   - CPU Golden Reference (int_hydra_codec.cpp)
@@ -221,6 +221,27 @@ static inline uint64_t fnv1a_64(const uint8_t* data, size_t len) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+// Standard IEEE 802.3 CRC32 (0xEDB88320 reflected polynomial; bit-identical to zlib.crc32)
+static inline uint32_t crc32_ieee(const uint8_t* data, size_t len) {
+    static uint32_t table[256];
+    static bool inited = false;
+    if (!inited) {
+        for (uint32_t i = 0; i < 256U; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        inited = true;
+    }
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFU;
 }
 
 // ── Shared Event & Metrics Structs ──
@@ -449,7 +470,7 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     if (m.d_model == 0 || m.d_model > 256 || (m.d_model & (m.d_model - 1)) != 0) {
         throw std::runtime_error("d_model must be power of 2 in [1..256]");
     }
-    if (m.d_inner == 0 || m.d_inner > 256) throw std::runtime_error("d_inner must be in [1..256]");
+    if (m.d_inner == 0 || m.d_inner > 512) throw std::runtime_error("d_inner must be in [1..512]");
     if (m.dt_rank == 0 || m.d_state == 0) throw std::runtime_error("dt_rank and d_state must be positive");
     if (static_cast<uint64_t>(m.dt_rank) + 2ULL * static_cast<uint64_t>(m.d_state) > 128ULL) {
         throw std::runtime_error("dt_rank + 2*d_state exceeds 128");
@@ -515,9 +536,22 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     return m;
 }
 
-// ── Shared IHB1 Container Structs & Helpers ──
+// ── Shared IHB2 / IHB1 Container Structs & Helpers ──
+// IHB2 layout:
+//   magic[4]      = "IHB2"
+//   model_hash    = u64 LE (FNV-1a of .ihm file)
+//   orig_len      = u64 LE (uncompressed byte length)
+//   orig_crc32    = u32 LE (IEEE 802.3 CRC32 of full uncompressed bytes, body + tail)
+//   block_bytes   = u32 LE
+//   n_blocks      = u32 LE
+//   tail_len      = u32 LE
+//   tail[tail_len], followed by per-block (n_words, n_rans_words, n_raw_bytes, rans_words[], raw_bytes[])
+// Legacy IHB1 containers (omitting orig_crc32) are also accepted on decode for backwards compatibility.
 
 struct DecodedContainerHeader {
+    uint32_t version = 2;
+    bool has_crc32 = false;
+    uint32_t orig_crc32 = 0;
     uint64_t orig_len = 0;
     uint32_t block_bytes = 0;
     uint32_t n_blocks = 0;
@@ -532,17 +566,29 @@ struct DecodedContainerHeader {
     std::vector<BlockView> blocks;
 };
 
-static inline DecodedContainerHeader parse_ihb1_container(const IntHydraModelHost& m, const std::vector<uint8_t>& in_buf) {
+static inline DecodedContainerHeader parse_ihb_container(const IntHydraModelHost& m, const std::vector<uint8_t>& in_buf) {
     ByteReader r{in_buf.data(), 0, in_buf.size()};
     uint8_t magic[4];
     r.read_bytes(magic, 4);
-    if (std::memcmp(magic, "IHB1", 4) != 0) throw std::runtime_error("Bad IHB1 magic");
 
     DecodedContainerHeader h;
+    if (std::memcmp(magic, "IHB2", 4) == 0) {
+        h.version = 2;
+        h.has_crc32 = true;
+    } else if (std::memcmp(magic, "IHB1", 4) == 0) {
+        h.version = 1;
+        h.has_crc32 = false;
+    } else {
+        throw std::runtime_error("Bad IHB container magic (expected IHB2 or IHB1)");
+    }
+
     uint64_t mhash = 0;
     r.read_u64(mhash);
     if (mhash != m.model_hash) throw std::runtime_error("Model hash mismatch");
     r.read_u64(h.orig_len);
+    if (h.has_crc32) {
+        r.read_u32(h.orig_crc32);
+    }
     r.read_u32(h.block_bytes);
     r.read_u32(h.n_blocks);
     r.read_u32(h.tail_len);
@@ -573,7 +619,7 @@ static inline DecodedContainerHeader parse_ihb1_container(const IntHydraModelHos
         r.read_vec_u8(h.blocks[b].raw_bytes, nrb);
         total_body += static_cast<size_t>(nw) * m.K;
     }
-    if (r.pos != r.len) throw std::runtime_error("Trailing garbage in IHB1 container");
+    if (r.pos != r.len) throw std::runtime_error("Trailing garbage in IHB container");
     if (total_body + h.tail_len != h.orig_len) throw std::runtime_error("Block word total != orig_len");
     return h;
 }

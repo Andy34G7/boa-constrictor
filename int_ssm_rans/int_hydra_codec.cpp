@@ -1,4 +1,4 @@
-// Standalone Bit-Exact Integer-Deterministic HydraBOA + 16-bit rANS CPU Reference Codec (IHM1 / IHB1)
+// Standalone Bit-Exact Integer-Deterministic HydraBOA + 16-bit rANS CPU Reference Codec (IHM1 / IHB2)
 // Shares frozen integer arithmetic, model loader, and container I/O with int_hydra_gpu.cu via int_hydra_common.hpp.
 //
 // Compile:
@@ -29,8 +29,8 @@ struct BackboneState {
 
 static void step_backbone(const IntHydraModelHost& m, const uint8_t* prev_word, BackboneState& st, int16_t* H_out) {
     const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv;
-    int16_t x[256], ln1_out[256], xz[512], xs[256], zs[256], deltaBC[128], dt_pre[256];
-    int16_t y_ssm[256], gated[256], m_out[256], ln2_out[256], ff_h[1024], ff_out[256], blk_out[256];
+    int16_t x[256], ln1_out[256], xz[1024], xs[512], zs[512], deltaBC[128], dt_pre[512];
+    int16_t y_ssm[512], gated[512], m_out[256], ln2_out[256], ff_h[1024], ff_out[256], blk_out[256];
     int16_t c_in[1024];
 
     if (prev_word == nullptr) {
@@ -628,10 +628,12 @@ int main(int argc, char** argv) {
 
             std::vector<uint8_t> out_buf;
             auto append_raw = [&](const uint8_t* p, size_t n) { out_buf.insert(out_buf.end(), p, p + n); };
-            const uint8_t magic_ihb[4] = {'I', 'H', 'B', '1'};
+            const uint8_t magic_ihb[4] = {'I', 'H', 'B', '2'};
+            uint32_t orig_crc32 = crc32_ieee(in_buf.data(), in_buf.size());
             append_raw(magic_ihb, 4);
             append_le64(out_buf, m.model_hash);
             append_le64(out_buf, orig_len);
+            append_le32(out_buf, orig_crc32);
             append_le32(out_buf, block_bytes);
             append_le32(out_buf, n_blocks);
             append_le32(out_buf, tail_len);
@@ -670,7 +672,7 @@ int main(int argc, char** argv) {
             print_json_metrics(mode, orig_len, out_buf.size(), m.model_file_bytes, ms, block_bytes, n_thr, tot);
             return 0;
         } else if (mode == "decode") {
-            DecodedContainerHeader h = parse_ihb1_container(m, in_buf);
+            DecodedContainerHeader h = parse_ihb_container(m, in_buf);
             std::vector<uint8_t> out_buf(h.orig_len);
             if (h.tail_len > 0) std::memcpy(out_buf.data() + (h.orig_len - h.tail_len), h.tail.data(), h.tail_len);
 
@@ -710,6 +712,12 @@ int main(int argc, char** argv) {
             for (uint32_t b = 0; b < h.n_blocks; ++b) {
                 if (!ok_flags[b]) throw std::runtime_error("Decode failed or state/cursor mismatch in block " + std::to_string(b));
                 tot.add(bstats[b]);
+            }
+            if (h.has_crc32) {
+                uint32_t got_crc = crc32_ieee(out_buf.data(), out_buf.size());
+                if (got_crc != h.orig_crc32) {
+                    throw std::runtime_error("IHB2 CRC32 mismatch (corrupted raw side-stream, tail, or payload)");
+                }
             }
 
             std::ofstream fout(out_path, std::ios::binary);
