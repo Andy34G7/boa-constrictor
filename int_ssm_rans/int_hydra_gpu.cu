@@ -43,14 +43,7 @@ struct QLinearDev {
     const int32_t* b_q;
 };
 
-struct IntHydraModelDev {
-    uint32_t d_model, d_inner, d_state, dt_rank, d_conv, K, vocab_size;
-    int32_t ent_gate_thresh_q8;
-    bool msb_first, has_zero_head, has_low16_head, has_ent_gate;
-
-    const int16_t* byte_embed_q10;
-    const int16_t* bos_embed_q10;
-    QLinearDev chunk_proj;
+struct MambaBlockDev {
     const int16_t* ln1_g;
     const int16_t* ln1_b;
     QLinearDev in_proj;
@@ -66,12 +59,25 @@ struct IntHydraModelDev {
     const int16_t* ln2_b;
     QLinearDev ff1;
     QLinearDev ff2;
+};
+
+struct IntHydraModelDev {
+    uint32_t num_layers;
+    uint32_t d_model, d_inner, d_state, dt_rank, d_conv, K, vocab_size;
+    int32_t ent_gate_thresh_q8;
+    bool msb_first, has_zero_head, has_low16_head, has_ent_gate, shared_low16_gate;
+
+    const int16_t* byte_embed_q10;
+    const int16_t* bos_embed_q10;
+    QLinearDev chunk_proj;
+    const MambaBlockDev* blocks; // Device array [num_layers] (keeps kernel arg struct < 1.5 KB!)
     const int16_t* bnorm_g;
     const int16_t* bnorm_b;
 
     QLinearDev head_fc1[4];
     QLinearDev head_fc2[4];
     QLinearDev zero_fc1, zero_fc2;
+    QLinearDev low16_gate_fc1; // Shared 3D->D ReLU trunk when shared_low16_gate==true
     QLinearDev low16_fc1, low16_fc2;
     QLinearDev gate_fc1, gate_fc2;
 
@@ -85,6 +91,7 @@ struct IntHydraModelDev {
 // RAII holder for all device model allocations
 struct DeviceModelOwner {
     IntHydraModelDev d{};
+    std::vector<MambaBlockDev> h_blocks;
     std::vector<void*> ptrs;
 
     template <typename T>
@@ -128,6 +135,7 @@ struct DeviceModelOwner {
     }
 
     explicit DeviceModelOwner(const IntHydraModelHost& m) {
+        d.num_layers = m.num_layers;
         d.d_model = m.d_model;
         d.d_inner = m.d_inner;
         d.d_state = m.d_state;
@@ -140,25 +148,33 @@ struct DeviceModelOwner {
         d.has_zero_head = m.has_zero_head;
         d.has_low16_head = m.has_low16_head;
         d.has_ent_gate = m.has_ent_gate;
+        d.shared_low16_gate = m.shared_low16_gate;
 
         d.byte_embed_q10 = upload(m.byte_embed_q10);
         d.bos_embed_q10 = upload(m.bos_embed_q10);
         d.chunk_proj = upload_ql(m.chunk_proj);
-        d.ln1_g = upload(m.ln1_g);
-        d.ln1_b = upload(m.ln1_b);
-        d.in_proj = upload_ql(m.in_proj);
-        d.conv_w_q = upload(m.conv_w_q);
-        d.conv_mul = upload(m.conv_mul);
-        d.conv_b_q = upload(m.conv_b_q);
-        d.x_proj = upload_ql(m.x_proj);
-        d.dt_proj = upload_ql(m.dt_proj);
-        d.A_neg_q10 = upload(m.A_neg_q10);
-        d.D_q10 = upload(m.D_q10);
-        d.out_proj = upload_ql(m.out_proj);
-        d.ln2_g = upload(m.ln2_g);
-        d.ln2_b = upload(m.ln2_b);
-        d.ff1 = upload_ql(m.ff1);
-        d.ff2 = upload_ql(m.ff2);
+
+        h_blocks.resize(m.num_layers);
+        for (uint32_t l = 0; l < m.num_layers; ++l) {
+            const MambaBlockHost& b = m.blocks[l];
+            MambaBlockDev& bd = h_blocks[l];
+            bd.ln1_g = upload(b.ln1_g);
+            bd.ln1_b = upload(b.ln1_b);
+            bd.in_proj = upload_ql(b.in_proj);
+            bd.conv_w_q = upload(b.conv_w_q);
+            bd.conv_mul = upload(b.conv_mul);
+            bd.conv_b_q = upload(b.conv_b_q);
+            bd.x_proj = upload_ql(b.x_proj);
+            bd.dt_proj = upload_ql(b.dt_proj);
+            bd.A_neg_q10 = upload(b.A_neg_q10);
+            bd.D_q10 = upload(b.D_q10);
+            bd.out_proj = upload_ql(b.out_proj);
+            bd.ln2_g = upload(b.ln2_g);
+            bd.ln2_b = upload(b.ln2_b);
+            bd.ff1 = upload_ql(b.ff1);
+            bd.ff2 = upload_ql(b.ff2);
+        }
+        d.blocks = upload(h_blocks);
         d.bnorm_g = upload(m.bnorm_g);
         d.bnorm_b = upload(m.bnorm_b);
 
@@ -170,13 +186,19 @@ struct DeviceModelOwner {
             d.zero_fc1 = upload_ql(m.zero_fc1);
             d.zero_fc2 = upload_ql(m.zero_fc2);
         }
-        if (m.has_low16_head) {
-            d.low16_fc1 = upload_ql(m.low16_fc1);
-            d.low16_fc2 = upload_ql(m.low16_fc2);
-        }
-        if (m.has_ent_gate) {
-            d.gate_fc1 = upload_ql(m.gate_fc1);
-            d.gate_fc2 = upload_ql(m.gate_fc2);
+        if (m.shared_low16_gate) {
+            if (m.has_low16_head || m.has_ent_gate) d.low16_gate_fc1 = upload_ql(m.low16_gate_fc1);
+            if (m.has_low16_head) d.low16_fc2 = upload_ql(m.low16_fc2);
+            if (m.has_ent_gate) d.gate_fc2 = upload_ql(m.gate_fc2);
+        } else {
+            if (m.has_low16_head) {
+                d.low16_fc1 = upload_ql(m.low16_fc1);
+                d.low16_fc2 = upload_ql(m.low16_fc2);
+            }
+            if (m.has_ent_gate) {
+                d.gate_fc1 = upload_ql(m.gate_fc1);
+                d.gate_fc2 = upload_ql(m.gate_fc2);
+            }
         }
 
         d.silu_lut = upload(m.silu_lut);
@@ -612,9 +634,12 @@ __global__ void ker_layernorm_batch(
     warp_layernorm_row(X + static_cast<size_t>(row) * D, g, b, Out + static_cast<size_t>(row) * D, D, lane);
 }
 
-// 4. Parallel Causal Conv1D + SiLU across (block, t, ed)
+// 4. Parallel Causal Conv1D + SiLU across (block, t, ed) for layer `blk`
 __global__ void ker_conv1d_silu_prefill(
-    IntHydraModelDev m,
+    MambaBlockDev blk,
+    const int16_t* silu_lut,
+    uint32_t d_inner,
+    uint32_t d_conv,
     const int16_t* xz_seq,   // [total_words, 2*ED]
     const uint32_t* blk_word_offs,
     const uint32_t* blk_nwords,
@@ -628,21 +653,21 @@ __global__ void ker_conv1d_silu_prefill(
     uint32_t nw = blk_nwords[b];
     uint32_t ed = threadIdx.x;
     uint32_t t = blockIdx.y;
-    if (t >= nw || ed >= m.d_inner) return;
+    if (t >= nw || ed >= d_inner) return;
 
     uint32_t base_w = blk_word_offs[b];
     uint32_t widx = base_w + t;
-    const int8_t* cw = m.conv_w_q + static_cast<size_t>(ed) * m.d_conv;
+    const int8_t* cw = blk.conv_w_q + static_cast<size_t>(ed) * d_conv;
     int64_t acc = 0;
-    for (uint32_t tap = 0; tap < m.d_conv; ++tap) {
-        int src_t = static_cast<int>(t) - static_cast<int>(m.d_conv - 1 - tap);
-        int16_t xv = (src_t >= 0) ? xz_seq[static_cast<size_t>(base_w + src_t) * (2 * m.d_inner) + ed] : 0;
+    for (uint32_t tap = 0; tap < d_conv; ++tap) {
+        int src_t = static_cast<int>(t) - static_cast<int>(d_conv - 1 - tap);
+        int16_t xv = (src_t >= 0) ? xz_seq[static_cast<size_t>(base_w + src_t) * (2 * d_inner) + ed] : 0;
         acc += static_cast<int64_t>(xv) * static_cast<int64_t>(cw[tap]);
     }
-    int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
-    int16_t zv = xz_seq[static_cast<size_t>(widx) * (2 * m.d_inner) + m.d_inner + ed];
-    xs_seq[static_cast<size_t>(widx) * m.d_inner + ed] = lut_silu(xc, m.silu_lut);
-    zs_seq[static_cast<size_t>(widx) * m.d_inner + ed] = lut_silu(zv, m.silu_lut);
+    int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(blk.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(blk.conv_b_q[ed]));
+    int16_t zv = xz_seq[static_cast<size_t>(widx) * (2 * d_inner) + d_inner + ed];
+    xs_seq[static_cast<size_t>(widx) * d_inner + ed] = lut_silu(xc, silu_lut);
+    zs_seq[static_cast<size_t>(widx) * d_inner + ed] = lut_silu(zv, silu_lut);
 }
 
 // Extract delta slice [:, :R] from deltaBC_seq [M, R+2N] for batched dt_proj
@@ -665,7 +690,12 @@ __global__ void ker_extract_delta(
 //    Fast-path template for N==16 keeps all 16 int32 states purely in registers (0-byte stack frame!).
 template <uint32_t FIXED_N>
 __global__ void ker_ssm_scan_blocks_tpl(
-    IntHydraModelDev m,
+    MambaBlockDev blk,
+    const uint32_t* __restrict__ softplus_lut,
+    const uint32_t* __restrict__ exp_neg_lut,
+    uint32_t d_inner,
+    uint32_t d_state,
+    uint32_t dt_rank,
     const int16_t* __restrict__ xs_seq,
     const int16_t* __restrict__ zs_seq,
     const int16_t* __restrict__ deltaBC_seq,
@@ -677,10 +707,10 @@ __global__ void ker_ssm_scan_blocks_tpl(
 ) {
     uint32_t b = blockIdx.x;
     uint32_t ed = threadIdx.x;
-    if (b >= n_blocks || ed >= m.d_inner) return;
+    if (b >= n_blocks || ed >= d_inner) return;
 
-    const uint32_t N = (FIXED_N > 0U) ? FIXED_N : m.d_state;
-    const uint32_t R = m.dt_rank;
+    const uint32_t N = (FIXED_N > 0U) ? FIXED_N : d_state;
+    const uint32_t R = dt_rank;
     const uint32_t dbc_stride = R + 2 * N;
     const uint32_t base_w = blk_word_offs[b];
     const uint32_t nw = blk_nwords[b];
@@ -692,14 +722,14 @@ __global__ void ker_ssm_scan_blocks_tpl(
         if (FIXED_N > 0U || n < N) h_reg[n] = 0;
     }
 
-    const int32_t* A_row = m.A_neg_q10 + static_cast<size_t>(ed) * N;
-    const int64_t D_val = static_cast<int64_t>(__ldg(m.D_q10 + ed));
+    const int32_t* A_row = blk.A_neg_q10 + static_cast<size_t>(ed) * N;
+    const int64_t D_val = static_cast<int64_t>(__ldg(blk.D_q10 + ed));
 
     for (uint32_t t = 0; t < nw; ++t) {
         uint32_t widx = base_w + t;
-        int64_t x_val = static_cast<int64_t>(xs_seq[static_cast<size_t>(widx) * m.d_inner + ed]);
-        int64_t z_val = static_cast<int64_t>(zs_seq[static_cast<size_t>(widx) * m.d_inner + ed]);
-        int64_t dt_q14 = lut_softplus(dt_pre_seq[static_cast<size_t>(widx) * m.d_inner + ed], m.softplus_lut);
+        int64_t x_val = static_cast<int64_t>(xs_seq[static_cast<size_t>(widx) * d_inner + ed]);
+        int64_t z_val = static_cast<int64_t>(zs_seq[static_cast<size_t>(widx) * d_inner + ed]);
+        int64_t dt_q14 = lut_softplus(dt_pre_seq[static_cast<size_t>(widx) * d_inner + ed], softplus_lut);
         const int16_t* B_q10 = deltaBC_seq + static_cast<size_t>(widx) * dbc_stride + R;
         const int16_t* C_q10 = B_q10 + N;
 
@@ -710,7 +740,7 @@ __global__ void ker_ssm_scan_blocks_tpl(
             int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(__ldg(A_row + n)), 12);
             if (u_q12 < 0) u_q12 = 0;
             if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-            int64_t dA_q16 = static_cast<int64_t>(__ldg(m.exp_neg_lut + u_q12));
+            int64_t dA_q16 = static_cast<int64_t>(__ldg(exp_neg_lut + u_q12));
             int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
             int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
             int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_reg[n]), 16) + dBx_q16;
@@ -720,7 +750,7 @@ __global__ void ker_ssm_scan_blocks_tpl(
         }
         int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(D_val * x_val, 10);
         int16_t y_ssm = clamp_i16(yt);
-        gated_seq[static_cast<size_t>(widx) * m.d_inner + ed] =
+        gated_seq[static_cast<size_t>(widx) * d_inner + ed] =
             clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * z_val, Q_ACT));
     }
 }
@@ -728,6 +758,11 @@ __global__ void ker_ssm_scan_blocks_tpl(
 __global__ void ker_gelu_inplace(int16_t* X, const int16_t* gelu_lut, size_t n) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) X[i] = lut_gelu(X[i], gelu_lut);
+}
+
+__global__ void ker_residual_add_inplace(int16_t* x_seq, const int16_t* ff_out, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) x_seq[i] = clamp_i16(static_cast<int64_t>(x_seq[i]) + static_cast<int64_t>(ff_out[i]));
 }
 
 // Coalesced Warp-Per-Row Residual + LayerNorm (4 warps/block, 0-byte stack frame!)
@@ -887,13 +922,20 @@ __global__ void ker_routed_eval_words(
                 s_inp[2 * D + d] = __ldg(e1 + d);
             }
             __syncwarp();
+            if (m.shared_low16_gate) {
+                warp_qlinear_row(m.low16_gate_fc1, s_inp, s_h1, s_xq, lane);
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                __syncwarp();
+            }
         }
 
         // 4) Low16-zero shortcut
         if (m.has_low16_head) {
-            warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
-            __syncwarp();
+            if (!m.shared_low16_gate) {
+                warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                __syncwarp();
+            }
             warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
                 int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
@@ -911,11 +953,13 @@ __global__ void ker_routed_eval_words(
             }
         }
 
-        // 5) Causal entropy-gated raw bypass (reuses s_inp already loaded above!)
+        // 5) Causal entropy-gated raw bypass (reuses s_h1 when shared_low16_gate, else s_inp!)
         if (m.has_ent_gate) {
-            warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
-            __syncwarp();
+            if (!m.shared_low16_gate) {
+                warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                __syncwarp();
+            }
             warp_qlinear_row(m.gate_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
                 int skip = (static_cast<int32_t>(s_logits[0]) >= m.ent_gate_thresh_q8) ? 1 : 0;
@@ -1113,13 +1157,13 @@ __global__ void ker_routed_decode_warp(
     uint32_t* s_cdf = u_big.cdfw.cdf;
     uint64_t* s_lane_pref = u_big.cdfw.lane_pref;
 
-    const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv;
-    // Coalesced [DC-1, ED] and [N, ED] state layouts per block (adjacent lanes read adjacent ed!)
-    int16_t* conv_buf = d_conv_state + static_cast<size_t>(b) * (DC - 1) * ED;
-    int32_t* h_q16 = d_ssm_state + static_cast<size_t>(b) * N * ED;
+    const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv, NL = m.num_layers;
+    // Coalesced [NL, DC-1, ED] and [NL, N, ED] state layouts per block (adjacent lanes read adjacent ed!)
+    int16_t* conv_buf_all = d_conv_state + static_cast<size_t>(b) * NL * (DC - 1) * ED;
+    int32_t* h_q16_all = d_ssm_state + static_cast<size_t>(b) * NL * N * ED;
 
-    for (uint32_t i = static_cast<uint32_t>(lane); i < ED * (DC - 1); i += 32U) conv_buf[i] = 0;
-    for (uint32_t i = static_cast<uint32_t>(lane); i < ED * N; i += 32U) h_q16[i] = 0;
+    for (uint32_t i = static_cast<uint32_t>(lane); i < NL * ED * (DC - 1); i += 32U) conv_buf_all[i] = 0;
+    for (uint32_t i = static_cast<uint32_t>(lane); i < NL * ED * N; i += 32U) h_q16_all[i] = 0;
 
     const uint32_t* rwords = d_rans_in + d_rans_offs[b];
     uint32_t nrw = d_rans_lens[b];
@@ -1199,66 +1243,72 @@ __global__ void ker_routed_decode_warp(
             warp_qlinear_row(m.chunk_proj, s_inp, s_x, s_xq, lane);
         }
 
-        warp_layernorm_row(s_x, m.ln1_g, m.ln1_b, s_ln, D, lane);
-        warp_qlinear_row(m.in_proj, s_ln, s_xz, s_xq, lane);
+        for (uint32_t l = 0; l < NL; ++l) {
+            const MambaBlockDev& blk = m.blocks[l];
+            int16_t* conv_buf = conv_buf_all + static_cast<size_t>(l) * (DC - 1) * ED;
+            int32_t* h_q16 = h_q16_all + static_cast<size_t>(l) * N * ED;
 
-        // Warp-parallel conv1d + SiLU across ED channels (coalesced [tap * ED + ed] state!)
-        for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
-            const int8_t* cw = m.conv_w_q + ed * DC;
-            int64_t acc = 0;
-            for (uint32_t tap = 0; tap < DC - 1; ++tap) {
-                acc += static_cast<int64_t>(conv_buf[tap * ED + ed]) * static_cast<int64_t>(__ldg(cw + tap));
+            warp_layernorm_row(s_x, blk.ln1_g, blk.ln1_b, s_ln, D, lane);
+            warp_qlinear_row(blk.in_proj, s_ln, s_xz, s_xq, lane);
+
+            // Warp-parallel conv1d + SiLU across ED channels (coalesced [tap * ED + ed] state!)
+            for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
+                const int8_t* cw = blk.conv_w_q + ed * DC;
+                int64_t acc = 0;
+                for (uint32_t tap = 0; tap < DC - 1; ++tap) {
+                    acc += static_cast<int64_t>(conv_buf[tap * ED + ed]) * static_cast<int64_t>(__ldg(cw + tap));
+                }
+                int16_t x_in = s_xz[ed];
+                acc += static_cast<int64_t>(x_in) * static_cast<int64_t>(__ldg(cw + DC - 1));
+                int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(__ldg(blk.conv_mul + ed)), REQ_SHIFT) + static_cast<int64_t>(__ldg(blk.conv_b_q + ed)));
+                s_xs[ed] = lut_silu(xc, m.silu_lut);
+                s_zs[ed] = lut_silu(s_xz[ED + ed], m.silu_lut);
+                for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) conv_buf[tap * ED + ed] = conv_buf[(tap + 1) * ED + ed];
+                conv_buf[(DC - 2) * ED + ed] = x_in;
             }
-            int16_t x_in = s_xz[ed];
-            acc += static_cast<int64_t>(x_in) * static_cast<int64_t>(__ldg(cw + DC - 1));
-            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(__ldg(m.conv_mul + ed)), REQ_SHIFT) + static_cast<int64_t>(__ldg(m.conv_b_q + ed)));
-            s_xs[ed] = lut_silu(xc, m.silu_lut);
-            s_zs[ed] = lut_silu(s_xz[ED + ed], m.silu_lut);
-            for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) conv_buf[tap * ED + ed] = conv_buf[(tap + 1) * ED + ed];
-            conv_buf[(DC - 2) * ED + ed] = x_in;
-        }
-        __syncwarp();
+            __syncwarp();
 
-        warp_qlinear_row(m.x_proj, s_xs, s_deltaBC, s_xq, lane);
-        warp_qlinear_row(m.dt_proj, s_deltaBC, s_dt, s_xq, lane);
+            warp_qlinear_row(blk.x_proj, s_xs, s_deltaBC, s_xq, lane);
+            warp_qlinear_row(blk.dt_proj, s_deltaBC, s_dt, s_xq, lane);
 
-        // Warp-parallel SSM step across ED channels (coalesced [n * ED + ed] state!)
-        const int16_t* B_q10 = s_deltaBC + R;
-        const int16_t* C_q10 = s_deltaBC + R + N;
-        for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
-            int64_t dt_q14 = lut_softplus(s_dt[ed], m.softplus_lut);
-            const int32_t* A_row = m.A_neg_q10 + ed * N;
-            int64_t x_val = static_cast<int64_t>(s_xs[ed]);
-            int64_t y_sum = 0;
-            for (uint32_t n = 0; n < N; ++n) {
-                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(__ldg(A_row + n)), 12);
-                if (u_q12 < 0) u_q12 = 0;
-                if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-                int64_t dA_q16 = static_cast<int64_t>(__ldg(m.exp_neg_lut + u_q12));
-                int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
-                int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
-                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_q16[n * ED + ed]), 16) + dBx_q16;
-                int32_t h_new = clamp_i32_sym(h_raw);
-                h_q16[n * ED + ed] = h_new;
-                y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+            // Warp-parallel SSM step across ED channels (coalesced [n * ED + ed] state!)
+            const int16_t* B_q10 = s_deltaBC + R;
+            const int16_t* C_q10 = s_deltaBC + R + N;
+            for (uint32_t ed = static_cast<uint32_t>(lane); ed < ED; ed += 32U) {
+                int64_t dt_q14 = lut_softplus(s_dt[ed], m.softplus_lut);
+                const int32_t* A_row = blk.A_neg_q10 + ed * N;
+                int64_t x_val = static_cast<int64_t>(s_xs[ed]);
+                int64_t y_sum = 0;
+                for (uint32_t n = 0; n < N; ++n) {
+                    int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(__ldg(A_row + n)), 12);
+                    if (u_q12 < 0) u_q12 = 0;
+                    if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
+                    int64_t dA_q16 = static_cast<int64_t>(__ldg(m.exp_neg_lut + u_q12));
+                    int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
+                    int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
+                    int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_q16[n * ED + ed]), 16) + dBx_q16;
+                    int32_t h_new = clamp_i32_sym(h_raw);
+                    h_q16[n * ED + ed] = h_new;
+                    y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+                }
+                int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(__ldg(blk.D_q10 + ed)) * x_val, 10);
+                int16_t y_ssm = clamp_i16(yt);
+                s_gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(s_zs[ed]), Q_ACT));
             }
-            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(__ldg(m.D_q10 + ed)) * x_val, 10);
-            int16_t y_ssm = clamp_i16(yt);
-            s_gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(s_zs[ed]), Q_ACT));
-        }
-        __syncwarp();
+            __syncwarp();
 
-        warp_qlinear_row(m.out_proj, s_gated, s_h1, s_xq, lane);
-        warp_layernorm_row(s_h1, m.ln2_g, m.ln2_b, s_ln, D, lane);
-        warp_qlinear_row(m.ff1, s_ln, s_ffh, s_xq, lane);
-        for (uint32_t i = static_cast<uint32_t>(lane); i < 4 * D; i += 32U) s_ffh[i] = lut_gelu(s_ffh[i], m.gelu_lut);
-        __syncwarp();
-        warp_qlinear_row(m.ff2, s_ffh, s_h1, s_xq, lane);
-        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
-            s_ln[d] = clamp_i16(static_cast<int64_t>(s_x[d]) + static_cast<int64_t>(s_h1[d]));
+            warp_qlinear_row(blk.out_proj, s_gated, s_h1, s_xq, lane);
+            warp_layernorm_row(s_h1, blk.ln2_g, blk.ln2_b, s_ln, D, lane);
+            warp_qlinear_row(blk.ff1, s_ln, s_ffh, s_xq, lane);
+            for (uint32_t i = static_cast<uint32_t>(lane); i < 4 * D; i += 32U) s_ffh[i] = lut_gelu(s_ffh[i], m.gelu_lut);
+            __syncwarp();
+            warp_qlinear_row(blk.ff2, s_ffh, s_h1, s_xq, lane);
+            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
+                s_x[d] = clamp_i16(static_cast<int64_t>(s_x[d]) + static_cast<int64_t>(s_h1[d]));
+            }
+            __syncwarp();
         }
-        __syncwarp();
-        warp_layernorm_row(s_ln, m.bnorm_g, m.bnorm_b, s_H, D, lane);
+        warp_layernorm_row(s_x, m.bnorm_g, m.bnorm_b, s_H, D, lane);
 
         // ── 3-Action Causal Routed Decode ──
         uint8_t b0 = warp_decode_head(0);
@@ -1308,12 +1358,19 @@ __global__ void ker_routed_decode_warp(
                     s_inp[2 * D + d] = __ldg(e1 + d);
                 }
                 __syncwarp();
+                if (m.shared_low16_gate) {
+                    warp_qlinear_row(m.low16_gate_fc1, s_inp, s_h1, s_xq, lane);
+                    for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                    __syncwarp();
+                }
             }
 
             if (m.has_low16_head) {
-                warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
-                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
-                __syncwarp();
+                if (!m.shared_low16_gate) {
+                    warp_qlinear_row(m.low16_fc1, s_inp, s_h1, s_xq, lane);
+                    for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                    __syncwarp();
+                }
                 warp_qlinear_row(m.low16_fc2, s_h1, s_logits, s_xq, lane);
                 if (lane == 0) {
                     int_cdf2_from_logits(s_logits, m.sm_exp_lut, s_cdf2);
@@ -1336,9 +1393,11 @@ __global__ void ker_routed_decode_warp(
         }
 
         if (!s_done_word && m.has_ent_gate) {
-            warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
-            for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
-            __syncwarp();
+            if (!m.shared_low16_gate) {
+                warp_qlinear_row(m.gate_fc1, s_inp, s_h1, s_xq, lane);
+                for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
+                __syncwarp();
+            }
             warp_qlinear_row(m.gate_fc2, s_h1, s_logits, s_xq, lane);
             if (lane == 0) {
                 if (static_cast<int32_t>(s_logits[0]) >= m.ent_gate_thresh_q8) {
@@ -1555,28 +1614,54 @@ int main(int argc, char** argv) {
                     );
                     launch_qlinear(dmod.d.chunk_proj, d_chunk_in, d_x_seq, wave_words);
                     ker_insert_bos<<<nb, D>>>(dmod.d.bos_embed_q10, d_offs, nb, D, d_x_seq);
-                    ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, dmod.d.ln1_g, dmod.d.ln1_b, d_ln1, wave_words, D);
-                    launch_qlinear(dmod.d.in_proj, d_ln1, d_xz, wave_words);
-                    ker_conv1d_silu_prefill<<<dim3(nb, wave_max_nw), ED>>>(dmod.d, d_xz, d_offs, d_nws, nb, d_xs, d_zs);
-                    launch_qlinear(dmod.d.x_proj, d_xs, d_dbc, wave_words);
-                    ker_extract_delta<<<(static_cast<size_t>(wave_words) * R + 255U) / 256U, 256U>>>(d_dbc, d_delta, wave_words, R, R + 2 * N);
-                    launch_qlinear(dmod.d.dt_proj, d_delta, d_dt, wave_words);
-                    CUDA_CHECK(cudaEventRecord(ev2));
 
-                    if (N == 16U) {
-                        ker_ssm_scan_blocks_tpl<16U><<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
-                    } else {
-                        ker_ssm_scan_blocks_tpl<0U><<<nb, ED>>>(dmod.d, d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated);
+                    float wave_pre = 0, wave_ssm = 0, wave_post = 0;
+                    for (uint32_t l = 0; l < m.num_layers; ++l) {
+                        const MambaBlockDev& blk = dmod.h_blocks[l];
+                        CUDA_CHECK(cudaEventRecord(ev2));
+                        ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, blk.ln1_g, blk.ln1_b, d_ln1, wave_words, D);
+                        launch_qlinear(blk.in_proj, d_ln1, d_xz, wave_words);
+                        ker_conv1d_silu_prefill<<<dim3(nb, wave_max_nw), ED>>>(
+                            blk, dmod.d.silu_lut, ED, m.d_conv, d_xz, d_offs, d_nws, nb, d_xs, d_zs
+                        );
+                        launch_qlinear(blk.x_proj, d_xs, d_dbc, wave_words);
+                        ker_extract_delta<<<(static_cast<size_t>(wave_words) * R + 255U) / 256U, 256U>>>(d_dbc, d_delta, wave_words, R, R + 2 * N);
+                        launch_qlinear(blk.dt_proj, d_delta, d_dt, wave_words);
+                        CUDA_CHECK(cudaEventRecord(ev3));
+
+                        if (N == 16U) {
+                            ker_ssm_scan_blocks_tpl<16U><<<nb, ED>>>(
+                                blk, dmod.d.softplus_lut, dmod.d.exp_neg_lut, ED, N, R,
+                                d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated
+                            );
+                        } else {
+                            ker_ssm_scan_blocks_tpl<0U><<<nb, ED>>>(
+                                blk, dmod.d.softplus_lut, dmod.d.exp_neg_lut, ED, N, R,
+                                d_xs, d_zs, d_dbc, d_dt, d_offs, d_nws, nb, d_gated
+                            );
+                        }
+                        CUDA_CHECK(cudaEventRecord(ev4));
+
+                        launch_qlinear(blk.out_proj, d_gated, d_mout, wave_words);
+                        ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_mout, blk.ln2_g, blk.ln2_b, d_ln2, wave_words, D);
+                        launch_qlinear(blk.ff1, d_ln2, d_ffh, wave_words);
+                        size_t ffh_n = static_cast<size_t>(wave_words) * 4 * D;
+                        ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
+                        launch_qlinear(blk.ff2, d_ffh, d_ffout, wave_words);
+                        if (l + 1 < m.num_layers) {
+                            size_t x_n = static_cast<size_t>(wave_words) * D;
+                            ker_residual_add_inplace<<<(x_n + 255) / 256, 256>>>(d_x_seq, d_ffout, x_n);
+                        } else {
+                            ker_residual_bnorm<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
+                        }
+                        CUDA_CHECK(cudaEventRecord(ev5));
+                        CUDA_CHECK(cudaEventSynchronize(ev5));
+                        float lp = 0, ls = 0, lpo = 0;
+                        CUDA_CHECK(cudaEventElapsedTime(&lp, (l == 0) ? ev1 : ev2, ev3));
+                        CUDA_CHECK(cudaEventElapsedTime(&ls, ev3, ev4));
+                        CUDA_CHECK(cudaEventElapsedTime(&lpo, ev4, ev5));
+                        wave_pre += lp; wave_ssm += ls; wave_post += lpo;
                     }
-                    CUDA_CHECK(cudaEventRecord(ev3));
-
-                    launch_qlinear(dmod.d.out_proj, d_gated, d_mout, wave_words);
-                    ker_layernorm_batch<<<(wave_words + 3U) >> 2, 128>>>(d_mout, dmod.d.ln2_g, dmod.d.ln2_b, d_ln2, wave_words, D);
-                    launch_qlinear(dmod.d.ff1, d_ln2, d_ffh, wave_words);
-                    size_t ffh_n = static_cast<size_t>(wave_words) * 4 * D;
-                    ker_gelu_inplace<<<(ffh_n + 255) / 256, 256>>>(d_ffh, dmod.d.gelu_lut, ffh_n);
-                    launch_qlinear(dmod.d.ff2, d_ffh, d_ffout, wave_words);
-                    ker_residual_bnorm<<<(wave_words + 3U) >> 2, 128>>>(d_x_seq, d_ffout, dmod.d.bnorm_g, dmod.d.bnorm_b, d_H, wave_words, D);
                     CUDA_CHECK(cudaEventRecord(ev4));
 
                     // Multi-warp parallel per-word routing & CDF evaluation + per-block rANS packer
@@ -1599,15 +1684,12 @@ int main(int argc, char** argv) {
                     CUDA_CHECK(cudaEventRecord(ev6));
                     CUDA_CHECK(cudaEventSynchronize(ev6));
 
-                    float t_h2d = 0, t_pre = 0, t_ssm = 0, t_post = 0, t_rout = 0, t_d2h = 0;
+                    float t_h2d = 0, t_rout = 0, t_d2h = 0;
                     CUDA_CHECK(cudaEventElapsedTime(&t_h2d, ev0, ev1));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_pre, ev1, ev2));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_ssm, ev2, ev3));
-                    CUDA_CHECK(cudaEventElapsedTime(&t_post, ev3, ev4));
                     CUDA_CHECK(cudaEventElapsedTime(&t_rout, ev4, ev5));
                     CUDA_CHECK(cudaEventElapsedTime(&t_d2h, ev5, ev6));
-                    h2d_ms += t_h2d; pre_gemm_ms += t_pre; ssm_ms += t_ssm;
-                    post_gemm_ms += t_post; routed_ms += t_rout; d2h_ms += t_d2h;
+                    h2d_ms += t_h2d; pre_gemm_ms += wave_pre; ssm_ms += wave_ssm;
+                    post_gemm_ms += wave_post; routed_ms += t_rout; d2h_ms += t_d2h;
 
                     for (uint32_t bi = 0; bi < nb; ++bi) {
                         uint32_t nrw = h_rans_lens[bi];
@@ -1690,8 +1772,8 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMalloc(&d_rawi, std::max<size_t>(1, max_wave_raw)));
                 CUDA_CHECK(cudaMalloc(&d_rawo, cap_blocks * sizeof(uint64_t)));
                 CUDA_CHECK(cudaMalloc(&d_rawl, cap_blocks * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(cap_blocks) * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
-                CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(cap_blocks) * m.d_inner * m.d_state * sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&d_conv_st, static_cast<size_t>(cap_blocks) * m.num_layers * m.d_inner * (m.d_conv - 1) * sizeof(int16_t)));
+                CUDA_CHECK(cudaMalloc(&d_ssm_st, static_cast<size_t>(cap_blocks) * m.num_layers * m.d_inner * m.d_state * sizeof(int32_t)));
                 CUDA_CHECK(cudaMalloc(&d_out, std::max<size_t>(1, max_wave_words) * 4));
                 CUDA_CHECK(cudaMalloc(&d_ok, cap_blocks * sizeof(int)));
                 CUDA_CHECK(cudaMalloc(&d_st, cap_blocks * sizeof(BlockStats)));

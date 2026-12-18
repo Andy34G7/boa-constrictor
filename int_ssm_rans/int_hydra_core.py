@@ -44,6 +44,7 @@ EXP_NEG_LEN = 65536    # u_q12 in [0, 65535] -> [0.0, 16.0)
 SM_EXP_LEN = 4096      # d_q8  in [0, 4095]  -> [0.0, 16.0)
 
 IHM_MAGIC = b"IHM1"
+IHM2_MAGIC = b"IHM2"
 IHB_MAGIC = b"IHB1"
 
 
@@ -235,6 +236,26 @@ def quantize_linear_from_torch(
 # ── Complete Integer Hydra Model Container ──
 
 @dataclass
+class MambaBlockInt:
+    """Single frozen integer Mamba-v1 + FFN block (used by IHM1 and multi-layer IHM2)."""
+    ln1_g: np.ndarray            # [D] int16 Q10
+    ln1_b: np.ndarray            # [D] int16 Q10
+    in_proj: QLinear             # [2*ED, D]
+    conv_w_q: np.ndarray         # [ED, d_conv] int8
+    conv_mul: np.ndarray         # [ED] int32
+    conv_b_q: np.ndarray         # [ED] int32 Q10
+    x_proj: QLinear              # [dt_rank + 2*N, ED]
+    dt_proj: QLinear             # [ED, dt_rank]
+    A_neg_q10: np.ndarray        # [ED, N] int32
+    D_q10: np.ndarray            # [ED] int16
+    out_proj: QLinear            # [D, ED]
+    ln2_g: np.ndarray            # [D] int16 Q10
+    ln2_b: np.ndarray            # [D] int16 Q10
+    ff1: QLinear                 # [4*D, D]
+    ff2: QLinear                 # [D, 4*D]
+
+
+@dataclass
 class IntHydraModel:
     d_model: int
     d_inner: int
@@ -253,23 +274,9 @@ class IntHydraModel:
     byte_embed_q10: np.ndarray   # [256, D] int16
     bos_embed_q10: np.ndarray    # [D] int16
 
-    # Backbone projections
+    # Backbone projections & multi-layer blocks (1..8)
     chunk_proj: QLinear          # [D, K*D]
-    ln1_g: np.ndarray            # [D] int16 Q10
-    ln1_b: np.ndarray            # [D] int16 Q10
-    in_proj: QLinear             # [2*ED, D]
-    conv_w_q: np.ndarray         # [ED, d_conv] int8
-    conv_mul: np.ndarray         # [ED] int32
-    conv_b_q: np.ndarray         # [ED] int32 Q10
-    x_proj: QLinear              # [dt_rank + 2*N, ED]
-    dt_proj: QLinear             # [ED, dt_rank]
-    A_neg_q10: np.ndarray        # [ED, N] int32
-    D_q10: np.ndarray            # [ED] int16
-    out_proj: QLinear            # [D, ED]
-    ln2_g: np.ndarray            # [D] int16 Q10
-    ln2_b: np.ndarray            # [D] int16 Q10
-    ff1: QLinear                 # [4*D, D]
-    ff2: QLinear                 # [D, 4*D]
+    blocks: list[MambaBlockInt]
     bnorm_g: np.ndarray          # [D] int16 Q10
     bnorm_b: np.ndarray          # [D] int16 Q10
 
@@ -278,12 +285,14 @@ class IntHydraModel:
     head_fc2: list[QLinear]
 
     # Optional gating heads
+    shared_low16_gate: bool = False
     zero_fc1: Optional[QLinear] = None
-    zero_fc2: Optional[QLinear] = None     # [2, D] logits Q8 (idx 0 = not-zero, idx 1 = zero)
+    zero_fc2: Optional[QLinear] = None        # [2, D] logits Q8 (idx 0 = not-zero, idx 1 = zero)
+    low16_gate_fc1: Optional[QLinear] = None  # [D, 3*D] shared trunk when shared_low16_gate=True
     low16_fc1: Optional[QLinear] = None
-    low16_fc2: Optional[QLinear] = None    # [2, D] logits Q8 (idx 0 = not-low16-zero, idx 1 = low16-zero)
+    low16_fc2: Optional[QLinear] = None       # [2, D] logits Q8 (idx 0 = not-low16-zero, idx 1 = low16-zero)
     gate_fc1: Optional[QLinear] = None
-    gate_fc2: Optional[QLinear] = None     # [1, D] scalar score Q8 (predicted bits for L1+L0)
+    gate_fc2: Optional[QLinear] = None        # [1, D] scalar score Q8 (predicted bits for L1+L0)
 
     luts: dict[str, np.ndarray] = field(default_factory=build_standard_luts)
 
@@ -293,33 +302,35 @@ class IntHydraModel:
         "inj_zero": 0, "state_sat": 0,
     })
 
+    @property
+    def num_layers(self) -> int:
+        return len(self.blocks)
+
     def reset_diag(self):
         for k in self.diag:
             self.diag[k] = 0
 
-    def _conv1d_step(self, x_t: np.ndarray, conv_buf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _conv1d_step(self, blk: MambaBlockInt, x_t: np.ndarray, conv_buf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Exact 4-tap depthwise conv1d for x_t: [B, ED] int16, conv_buf: [B, ED, d_conv-1] int16."""
         window = np.concatenate([conv_buf, x_t[:, :, None]], axis=2).astype(np.int64)  # [B, ED, 4]
-        acc = np.sum(window * self.conv_w_q.astype(np.int64)[None, :, :], axis=2, dtype=np.int64)
-        out = q_shift_round(acc * self.conv_mul.astype(np.int64)[None, :], REQ_SHIFT) + self.conv_b_q.astype(np.int64)[None, :]
+        acc = np.sum(window * blk.conv_w_q.astype(np.int64)[None, :, :], axis=2, dtype=np.int64)
+        out = q_shift_round(acc * blk.conv_mul.astype(np.int64)[None, :], REQ_SHIFT) + blk.conv_b_q.astype(np.int64)[None, :]
         out_i16 = np.clip(out, -32768, 32767).astype(np.int16)
         new_buf = np.concatenate([conv_buf[:, :, 1:], x_t[:, :, None]], axis=2)
         return out_i16, new_buf
 
-    def _ssm_step(self, x_t: np.ndarray, h_q16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _ssm_step(self, blk: MambaBlockInt, x_t: np.ndarray, h_q16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Exact fixed-point SSM step for x_t: [B, ED] int16, h_q16: [B, ED, N] int32."""
-        B = x_t.shape[0]
-        ED, N, R = self.d_inner, self.d_state, self.dt_rank
-        deltaBC = self.x_proj(x_t)  # [B, R + 2N] int16 Q10
+        N, R = self.d_state, self.dt_rank
+        deltaBC = blk.x_proj(x_t)  # [B, R + 2N] int16 Q10
         delta_in = deltaBC[:, :R]
         B_q10 = deltaBC[:, R : R + N].astype(np.int64)      # [B, N]
         C_q10 = deltaBC[:, R + N :].astype(np.int64)        # [B, N]
 
-        dt_pre = self.dt_proj(delta_in)                      # [B, ED] int16 Q10
+        dt_pre = blk.dt_proj(delta_in)                      # [B, ED] int16 Q10
         dt_q14 = lut_softplus(dt_pre, self.luts["softplus_lut"])  # [B, ED] int64 Q14
 
-        # u_q12 = round((dt_q14 * A_neg_q10) >> 12)
-        u_q12 = q_shift_round(dt_q14[:, :, None] * self.A_neg_q10.astype(np.int64)[None, :, :], 12)
+        u_q12 = q_shift_round(dt_q14[:, :, None] * blk.A_neg_q10.astype(np.int64)[None, :, :], 12)
         u_idx = np.clip(u_q12, 0, EXP_NEG_LEN - 1)
         dA_q16 = self.luts["exp_neg_lut"][u_idx].astype(np.int64)  # [B, ED, N] in [0, 65536]
 
@@ -327,7 +338,6 @@ class IntHydraModel:
         dBx_q16 = q_shift_round(dB_q14 * x_t.astype(np.int64)[:, :, None], 8)  # [B, ED, N]
 
         h_next_raw = q_shift_round(dA_q16 * h_q16.astype(np.int64), 16) + dBx_q16
-        # Diagnostics
         self.diag["decay_total"] += int(dA_q16.size)
         self.diag["decay_zero"] += int(np.sum(dA_q16 == 0))
         self.diag["decay_one"] += int(np.sum(dA_q16 == (1 << Q_STATE)))
@@ -335,53 +345,63 @@ class IntHydraModel:
         self.diag["state_sat"] += int(np.sum((h_next_raw > 0x7FFFFFFF) | (h_next_raw < -0x7FFFFFFF)))
 
         h_next = np.clip(h_next_raw, -0x7FFFFFFF, 0x7FFFFFFF).astype(np.int32)
-
-        # y = sum_n (h_next * C_q10) >> 16 + (D_q10 * x_t) >> 10
         y_sum_q26 = np.sum(h_next.astype(np.int64) * C_q10[:, None, :], axis=2, dtype=np.int64)
-        y_q10 = q_shift_round(y_sum_q26, 16) + q_shift_round(self.D_q10.astype(np.int64)[None, :] * x_t.astype(np.int64), 10)
+        y_q10 = q_shift_round(y_sum_q26, 16) + q_shift_round(blk.D_q10.astype(np.int64)[None, :] * x_t.astype(np.int64), 10)
         return np.clip(y_q10, -32768, 32767).astype(np.int16), h_next
 
-    def init_state(self, batch_size: int) -> tuple[np.ndarray, np.ndarray]:
-        conv_buf = np.zeros((batch_size, self.d_inner, self.d_conv - 1), dtype=np.int16)
-        h_q16 = np.zeros((batch_size, self.d_inner, self.d_state), dtype=np.int32)
-        return conv_buf, h_q16
+    def init_state(self, batch_size: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        return [
+            (
+                np.zeros((batch_size, self.d_inner, self.d_conv - 1), dtype=np.int16),
+                np.zeros((batch_size, self.d_inner, self.d_state), dtype=np.int32),
+            )
+            for _ in self.blocks
+        ]
 
-    def step_backbone(self, prev_word: Optional[np.ndarray], state: tuple[np.ndarray, np.ndarray], batch_size: int = 1) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
-        """Single-step streaming backbone. prev_word: [B, K] uint8/int64 or None for BOS."""
-        conv_buf, h_q16 = state
+    def step_backbone(
+        self,
+        prev_word: Optional[np.ndarray],
+        state: list[tuple[np.ndarray, np.ndarray]],
+        batch_size: int = 1,
+    ) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
+        """Single-step streaming backbone across all layers. prev_word: [B, K] uint8/int64 or None for BOS."""
         if prev_word is None:
             x = np.broadcast_to(self.bos_embed_q10[None, :], (batch_size, self.d_model)).copy()
         else:
             emb = self.byte_embed_q10[prev_word]  # [B, K, D]
             x = self.chunk_proj(emb.reshape(prev_word.shape[0], self.K * self.d_model))
 
-        ln1_out = int_layernorm(x, self.ln1_g, self.ln1_b)
-        xz = self.in_proj(ln1_out)  # [B, 2*ED]
-        x_b, z_b = xz[:, : self.d_inner], xz[:, self.d_inner :]
+        new_state = []
+        for l, blk in enumerate(self.blocks):
+            conv_buf, h_q16 = state[l]
+            ln1_out = int_layernorm(x, blk.ln1_g, blk.ln1_b)
+            xz = blk.in_proj(ln1_out)  # [B, 2*ED]
+            x_b, z_b = xz[:, : self.d_inner], xz[:, self.d_inner :]
 
-        xc, conv_buf = self._conv1d_step(x_b, conv_buf)
-        xs = lut_silu(xc, self.luts["silu_lut"])
-        y_ssm, h_q16 = self._ssm_step(xs, h_q16)
-        zs = lut_silu(z_b, self.luts["silu_lut"])
-        gated = np.clip(q_shift_round(y_ssm.astype(np.int64) * zs.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
-        m_out = self.out_proj(gated)
+            xc, conv_buf = self._conv1d_step(blk, x_b, conv_buf)
+            xs = lut_silu(xc, self.luts["silu_lut"])
+            y_ssm, h_q16 = self._ssm_step(blk, xs, h_q16)
+            zs = lut_silu(z_b, self.luts["silu_lut"])
+            gated = np.clip(q_shift_round(y_ssm.astype(np.int64) * zs.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
+            m_out = blk.out_proj(gated)
 
-        ln2_out = int_layernorm(m_out, self.ln2_g, self.ln2_b)
-        ff_h = lut_gelu(self.ff1(ln2_out), self.luts["gelu_lut"])
-        ff_out = self.ff2(ff_h)
-        blk_out = np.clip(x.astype(np.int64) + ff_out.astype(np.int64), -32768, 32767).astype(np.int16)
-        H_t = int_layernorm(blk_out, self.bnorm_g, self.bnorm_b)
-        return H_t, (conv_buf, h_q16)
+            ln2_out = int_layernorm(m_out, blk.ln2_g, blk.ln2_b)
+            ff_h = lut_gelu(blk.ff1(ln2_out), self.luts["gelu_lut"])
+            ff_out = blk.ff2(ff_h)
+            x = np.clip(x.astype(np.int64) + ff_out.astype(np.int64), -32768, 32767).astype(np.int16)
+            new_state.append((conv_buf, h_q16))
+
+        H_t = int_layernorm(x, self.bnorm_g, self.bnorm_b)
+        return H_t, new_state
 
     def forward_backbone_prefill(self, words: np.ndarray) -> np.ndarray:
         """
-        Parallel-prefill backbone for a batch of blocks words: [B, T, K] uint8.
+        Parallel-prefill backbone for a batch of blocks words: [B, T, K] uint8 across all layers.
         Batches ALL GEMMs across [B*T], runs exact sequential fixed-point SSM across T.
         Guaranteed BIT-IDENTICAL to calling step_backbone() T times!
         """
         B, T, K = words.shape
         assert K == self.K
-        # Shifted input: [BOS, w_0, ..., w_{T-2}]
         bos = np.broadcast_to(self.bos_embed_q10[None, None, :], (B, 1, self.d_model))
         if T > 1:
             emb = self.byte_embed_q10[words[:, :-1, :]]  # [B, T-1, K, D]
@@ -390,57 +410,57 @@ class IntHydraModel:
         else:
             x_seq = bos.copy()
 
-        ln1_seq = int_layernorm(x_seq, self.ln1_g, self.ln1_b)
-        xz_seq = self.in_proj(ln1_seq)  # [B, T, 2*ED] (single parallel GEMM!)
-        x_b_seq = xz_seq[:, :, : self.d_inner]
-        z_b_seq = xz_seq[:, :, self.d_inner :]
-
-        # Exact causal conv1d (parallel over B*T, identical 4-tap dot product)
-        pad = np.zeros((B, self.d_conv - 1, self.d_inner), dtype=np.int16)
-        xp = np.concatenate([pad, x_b_seq], axis=1).astype(np.int64)  # [B, T+3, ED]
-        acc = np.zeros((B, T, self.d_inner), dtype=np.int64)
-        for tap in range(self.d_conv):
-            acc += xp[:, tap : tap + T, :] * self.conv_w_q.astype(np.int64)[None, None, :, tap]
-        xc_seq = np.clip(
-            q_shift_round(acc * self.conv_mul.astype(np.int64)[None, None, :], REQ_SHIFT) + self.conv_b_q.astype(np.int64)[None, None, :],
-            -32768, 32767
-        ).astype(np.int16)
-        xs_seq = lut_silu(xc_seq, self.luts["silu_lut"])
-
-        # Precompute x_proj and dt_proj in parallel across all [B, T] (exact associative int64!)
-        deltaBC_seq = self.x_proj(xs_seq)  # [B, T, R + 2N]
         R, N = self.dt_rank, self.d_state
-        dt_pre_seq = self.dt_proj(deltaBC_seq[:, :, :R])  # [B, T, ED]
-        dt_q14_seq = lut_softplus(dt_pre_seq, self.luts["softplus_lut"])  # [B, T, ED]
-        B_seq = deltaBC_seq[:, :, R : R + N].astype(np.int64)
-        C_seq = deltaBC_seq[:, :, R + N :].astype(np.int64)
-
-        # Sequential exact fixed-point SSM recurrence across t=0..T-1
-        h_q16 = np.zeros((B, self.d_inner, N), dtype=np.int32)
-        y_seq = np.empty((B, T, self.d_inner), dtype=np.int16)
-        A_neg = self.A_neg_q10.astype(np.int64)[None, :, :]
-        D_q10 = self.D_q10.astype(np.int64)[None, :]
         exp_lut = self.luts["exp_neg_lut"]
-        for t in range(T):
-            dt_t = dt_q14_seq[:, t, :]
-            u_q12 = q_shift_round(dt_t[:, :, None] * A_neg, 12)
-            dA_q16 = exp_lut[np.clip(u_q12, 0, EXP_NEG_LEN - 1)].astype(np.int64)
-            dB_q14 = q_shift_round(dt_t[:, :, None] * B_seq[:, t, None, :], 10)
-            dBx_q16 = q_shift_round(dB_q14 * xs_seq[:, t, :].astype(np.int64)[:, :, None], 8)
-            h_raw = q_shift_round(dA_q16 * h_q16.astype(np.int64), 16) + dBx_q16
-            h_q16 = np.clip(h_raw, -0x7FFFFFFF, 0x7FFFFFFF).astype(np.int32)
-            y_sum = np.sum(h_q16.astype(np.int64) * C_seq[:, t, None, :], axis=2, dtype=np.int64)
-            yt = q_shift_round(y_sum, 16) + q_shift_round(D_q10 * xs_seq[:, t, :].astype(np.int64), 10)
-            y_seq[:, t, :] = np.clip(yt, -32768, 32767).astype(np.int16)
 
-        zs_seq = lut_silu(z_b_seq, self.luts["silu_lut"])
-        gated_seq = np.clip(q_shift_round(y_seq.astype(np.int64) * zs_seq.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
-        m_out_seq = self.out_proj(gated_seq)  # parallel GEMM
-        ln2_seq = int_layernorm(m_out_seq, self.ln2_g, self.ln2_b)
-        ff_h_seq = lut_gelu(self.ff1(ln2_seq), self.luts["gelu_lut"])  # parallel GEMM
-        ff_out_seq = self.ff2(ff_h_seq)  # parallel GEMM
-        blk_out_seq = np.clip(x_seq.astype(np.int64) + ff_out_seq.astype(np.int64), -32768, 32767).astype(np.int16)
-        H_seq = int_layernorm(blk_out_seq, self.bnorm_g, self.bnorm_b)
+        for blk in self.blocks:
+            ln1_seq = int_layernorm(x_seq, blk.ln1_g, blk.ln1_b)
+            xz_seq = blk.in_proj(ln1_seq)  # [B, T, 2*ED]
+            x_b_seq = xz_seq[:, :, : self.d_inner]
+            z_b_seq = xz_seq[:, :, self.d_inner :]
+
+            pad = np.zeros((B, self.d_conv - 1, self.d_inner), dtype=np.int16)
+            xp = np.concatenate([pad, x_b_seq], axis=1).astype(np.int64)
+            acc = np.zeros((B, T, self.d_inner), dtype=np.int64)
+            for tap in range(self.d_conv):
+                acc += xp[:, tap : tap + T, :] * blk.conv_w_q.astype(np.int64)[None, None, :, tap]
+            xc_seq = np.clip(
+                q_shift_round(acc * blk.conv_mul.astype(np.int64)[None, None, :], REQ_SHIFT) + blk.conv_b_q.astype(np.int64)[None, None, :],
+                -32768, 32767
+            ).astype(np.int16)
+            xs_seq = lut_silu(xc_seq, self.luts["silu_lut"])
+
+            deltaBC_seq = blk.x_proj(xs_seq)
+            dt_pre_seq = blk.dt_proj(deltaBC_seq[:, :, :R])
+            dt_q14_seq = lut_softplus(dt_pre_seq, self.luts["softplus_lut"])
+            B_seq = deltaBC_seq[:, :, R : R + N].astype(np.int64)
+            C_seq = deltaBC_seq[:, :, R + N :].astype(np.int64)
+
+            h_q16 = np.zeros((B, self.d_inner, N), dtype=np.int32)
+            y_seq = np.empty((B, T, self.d_inner), dtype=np.int16)
+            A_neg = blk.A_neg_q10.astype(np.int64)[None, :, :]
+            D_q10 = blk.D_q10.astype(np.int64)[None, :]
+            for t in range(T):
+                dt_t = dt_q14_seq[:, t, :]
+                u_q12 = q_shift_round(dt_t[:, :, None] * A_neg, 12)
+                dA_q16 = exp_lut[np.clip(u_q12, 0, EXP_NEG_LEN - 1)].astype(np.int64)
+                dB_q14 = q_shift_round(dt_t[:, :, None] * B_seq[:, t, None, :], 10)
+                dBx_q16 = q_shift_round(dB_q14 * xs_seq[:, t, :].astype(np.int64)[:, :, None], 8)
+                h_raw = q_shift_round(dA_q16 * h_q16.astype(np.int64), 16) + dBx_q16
+                h_q16 = np.clip(h_raw, -0x7FFFFFFF, 0x7FFFFFFF).astype(np.int32)
+                y_sum = np.sum(h_q16.astype(np.int64) * C_seq[:, t, None, :], axis=2, dtype=np.int64)
+                yt = q_shift_round(y_sum, 16) + q_shift_round(D_q10 * xs_seq[:, t, :].astype(np.int64), 10)
+                y_seq[:, t, :] = np.clip(yt, -32768, 32767).astype(np.int16)
+
+            zs_seq = lut_silu(z_b_seq, self.luts["silu_lut"])
+            gated_seq = np.clip(q_shift_round(y_seq.astype(np.int64) * zs_seq.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
+            m_out_seq = blk.out_proj(gated_seq)
+            ln2_seq = int_layernorm(m_out_seq, blk.ln2_g, blk.ln2_b)
+            ff_h_seq = lut_gelu(blk.ff1(ln2_seq), self.luts["gelu_lut"])
+            ff_out_seq = blk.ff2(ff_h_seq)
+            x_seq = np.clip(x_seq.astype(np.int64) + ff_out_seq.astype(np.int64), -32768, 32767).astype(np.int16)
+
+        H_seq = int_layernorm(x_seq, self.bnorm_g, self.bnorm_b)
         return H_seq  # [B, T, D] int16 Q10
 
     def predict_head(self, k: int, H: np.ndarray, prev_bytes: Optional[np.ndarray] = None) -> np.ndarray:
@@ -460,13 +480,15 @@ class IntHydraModel:
     def predict_low16_logits(self, H: np.ndarray, b01: np.ndarray) -> np.ndarray:
         emb = self.byte_embed_q10[b01].reshape(*H.shape[:-1], 2 * self.d_model)
         inp = np.concatenate([H, emb], axis=-1)
-        h1 = np.maximum(self.low16_fc1(inp), np.int16(0))
+        fc1 = self.low16_gate_fc1 if self.shared_low16_gate else self.low16_fc1
+        h1 = np.maximum(fc1(inp), np.int16(0))
         return self.low16_fc2(h1)  # [..., 2] int16 Q8
 
     def predict_ent_gate_q8(self, H: np.ndarray, b01: np.ndarray) -> np.ndarray:
         emb = self.byte_embed_q10[b01].reshape(*H.shape[:-1], 2 * self.d_model)
         inp = np.concatenate([H, emb], axis=-1)
-        h1 = np.maximum(self.gate_fc1(inp), np.int16(0))
+        fc1 = self.low16_gate_fc1 if self.shared_low16_gate else self.gate_fc1
+        h1 = np.maximum(fc1(inp), np.int16(0))
         return self.gate_fc2(h1)[..., 0]  # [...] int16 Q8 (predicted bits for L1+L0)
 
 
@@ -488,31 +510,34 @@ def quantize_hydra_from_torch(
       - 'W8A8_all'   : W8A8 on ALL linear layers (unless overridden by w8a16_layers)
     """
     assert mode in {"W8A16_mixed", "W8A8_bulk", "W8A8_all"}
-    assert len(model.blocks) == 1, f"IHM1 supports exactly 1 backbone block, got {len(model.blocks)}"
-    assert int(model.K) == 4 and int(model.vocab_size) == 256, "IHM1 requires K=4, vocab_size=256"
+    n_layers = len(model.blocks)
+    assert 1 <= n_layers <= 8, f"IHM2 supports 1..8 backbone blocks, got {n_layers}"
+    assert int(model.K) == 4 and int(model.vocab_size) == 256, "IHM requires K=4, vocab_size=256"
     shifts = calib_act_rshift or {}
     keep_a16 = w8a16_layers if w8a16_layers is not None else (
         {"x_proj", "dt_proj", "out_proj"} if mode == "W8A8_bulk" else set()
     )
 
-    def use_i8(layer_name: str) -> tuple[bool, int]:
+    def use_i8(layer_name: str, fallback_name: Optional[str] = None) -> tuple[bool, int]:
         if mode == "W8A16_mixed":
             return False, 0
-        if layer_name in keep_a16:
+        base_name = layer_name.split(".")[-1]
+        if layer_name in keep_a16 or base_name in keep_a16:
             return False, 0
-        if layer_name not in shifts:
-            raise KeyError(f"Missing calibrated act_rshift for W8A8 layer '{layer_name}'")
-        return True, int(shifts[layer_name])
+        if layer_name in shifts:
+            return True, int(shifts[layer_name])
+        if fallback_name and fallback_name in shifts:
+            return True, int(shifts[fallback_name])
+        raise KeyError(f"Missing calibrated act_rshift for W8A8 layer '{layer_name}'")
 
     d_model = int(model.d_model)
     K = int(model.K)
     V = int(model.vocab_size)
-    blk = model.blocks[0]
-    mamba = blk.mamba
-    d_inner = int(mamba.config.d_inner)
-    d_state = int(mamba.config.d_state)
-    dt_rank = int(mamba.config.dt_rank)
-    d_conv = int(mamba.config.d_conv)
+    m0 = model.blocks[0].mamba
+    d_inner = int(m0.config.d_inner)
+    d_state = int(m0.config.d_state)
+    dt_rank = int(m0.config.dt_rank)
+    d_conv = int(m0.config.d_conv)
 
     def to_q10_i16(t: torch.Tensor) -> np.ndarray:
         return np.clip(np.rint(t.detach().cpu().float().numpy() * (1 << Q_ACT)), -32768, 32767).astype(np.int16)
@@ -520,56 +545,84 @@ def quantize_hydra_from_torch(
     byte_embed_q10 = to_q10_i16(model.byte_embed.weight)
     bos_embed_q10 = to_q10_i16(model.bos_embed)
 
-    def qlin(mod: nn.Linear, name: str, out_q: int = Q_ACT) -> QLinear:
-        i8, rs = use_i8(name)
+    def qlin(mod: nn.Linear, name: str, out_q: int = Q_ACT, fallback_name: Optional[str] = None) -> QLinear:
+        i8, rs = use_i8(name, fallback_name=fallback_name)
         return quantize_linear_from_torch(mod, in_q=Q_ACT, out_q=out_q, act_is_i8=i8, act_rshift=rs)
 
-    # Depthwise conv1d: weight [ED, 1, d_conv], bias [ED]
-    cw = mamba.conv1d.weight.detach().cpu().float().numpy().reshape(d_inner, d_conv)
-    cb = mamba.conv1d.bias.detach().cpu().float().numpy() if mamba.conv1d.bias is not None else np.zeros(d_inner, dtype=np.float32)
-    cw_max = np.max(np.abs(cw), axis=1)
-    cw_scale = np.where(cw_max > 1e-12, cw_max / 127.0, 1.0 / 127.0)
-    conv_w_q = np.clip(np.rint(cw / cw_scale[:, None]), -127, 127).astype(np.int8)
-    conv_mul = np.clip(np.rint(cw_scale * (2.0 ** REQ_SHIFT)), 0, 0x7FFFFFFF).astype(np.int32)
-    conv_b_q = np.clip(np.rint(cb * (1 << Q_ACT)), -0x7FFFFFFF, 0x7FFFFFFF).astype(np.int32)
+    blocks_int: list[MambaBlockInt] = []
+    for l_idx, blk in enumerate(model.blocks):
+        mamba = blk.mamba
+        assert int(mamba.config.d_inner) == d_inner
+        assert int(mamba.config.d_state) == d_state
+        assert int(mamba.config.dt_rank) == dt_rank
+        assert int(mamba.config.d_conv) == d_conv
+        pfx = f"blk{l_idx}."
+        fb = (lambda n: n) if l_idx == 0 else (lambda n: None)
 
-    A_neg = np.exp(mamba.A_log.detach().cpu().float().numpy())
-    A_neg_q10 = np.clip(np.rint(A_neg * (1 << Q_ACT)), 0, 0x7FFFFFFF).astype(np.int32)
-    D_q10 = to_q10_i16(mamba.D)
+        cw = mamba.conv1d.weight.detach().cpu().float().numpy().reshape(d_inner, d_conv)
+        cb = mamba.conv1d.bias.detach().cpu().float().numpy() if mamba.conv1d.bias is not None else np.zeros(d_inner, dtype=np.float32)
+        cw_max = np.max(np.abs(cw), axis=1)
+        cw_scale = np.where(cw_max > 1e-12, cw_max / 127.0, 1.0 / 127.0)
+        conv_w_q = np.clip(np.rint(cw / cw_scale[:, None]), -127, 127).astype(np.int8)
+        conv_mul = np.clip(np.rint(cw_scale * (2.0 ** REQ_SHIFT)), 0, 0x7FFFFFFF).astype(np.int32)
+        conv_b_q = np.clip(np.rint(cb * (1 << Q_ACT)), -0x7FFFFFFF, 0x7FFFFFFF).astype(np.int32)
+
+        A_neg = np.exp(mamba.A_log.detach().cpu().float().numpy())
+        A_neg_q10 = np.clip(np.rint(A_neg * (1 << Q_ACT)), 0, 0x7FFFFFFF).astype(np.int32)
+        D_q10 = to_q10_i16(mamba.D)
+
+        blocks_int.append(MambaBlockInt(
+            ln1_g=to_q10_i16(blk.ln1.weight), ln1_b=to_q10_i16(blk.ln1.bias),
+            in_proj=qlin(mamba.in_proj, f"{pfx}in_proj", fallback_name=fb("in_proj")),
+            conv_w_q=conv_w_q, conv_mul=conv_mul, conv_b_q=conv_b_q,
+            x_proj=qlin(mamba.x_proj, f"{pfx}x_proj", fallback_name=fb("x_proj")),
+            dt_proj=qlin(mamba.dt_proj, f"{pfx}dt_proj", fallback_name=fb("dt_proj")),
+            A_neg_q10=A_neg_q10, D_q10=D_q10,
+            out_proj=qlin(mamba.out_proj, f"{pfx}out_proj", fallback_name=fb("out_proj")),
+            ln2_g=to_q10_i16(blk.ln2.weight), ln2_b=to_q10_i16(blk.ln2.bias),
+            ff1=qlin(blk.ff[0], f"{pfx}ff1", fallback_name=fb("ff1")),
+            ff2=qlin(blk.ff[2], f"{pfx}ff2", fallback_name=fb("ff2")),
+        ))
 
     head_fc1 = [qlin(model.heads[k][0], f"head{k}_fc1", out_q=Q_ACT) for k in range(K)]
     head_fc2 = [qlin(model.heads[k][2], f"head{k}_fc2", out_q=Q_LOGIT) for k in range(K)]
 
     has_zero = hasattr(model, "zero_head") and model.zero_head is not None
-    has_low16 = hasattr(model, "low16_head") and model.low16_head is not None
-    has_gate = hasattr(model, "ent_gate") and model.ent_gate is not None
+    shared_l16_gate = bool(getattr(model, "shared_low16_gate", False))
 
     zero_fc1 = qlin(model.zero_head[0], "zero_fc1", out_q=Q_ACT) if has_zero else None
     zero_fc2 = qlin(model.zero_head[2], "zero_fc2", out_q=Q_LOGIT) if has_zero else None
-    low16_fc1 = qlin(model.low16_head[0], "low16_fc1", out_q=Q_ACT) if has_low16 else None
-    low16_fc2 = qlin(model.low16_head[2], "low16_fc2", out_q=Q_LOGIT) if has_low16 else None
-    gate_fc1 = qlin(model.ent_gate[0], "gate_fc1", out_q=Q_ACT) if has_gate else None
-    gate_fc2 = qlin(model.ent_gate[2], "gate_fc2", out_q=Q_LOGIT) if has_gate else None
+
+    if shared_l16_gate:
+        has_low16 = hasattr(model, "low16_head_out") and model.low16_head_out is not None
+        has_gate = hasattr(model, "ent_gate_out") and model.ent_gate_out is not None
+        low16_gate_fc1 = qlin(model.low16_gate_trunk[0], "low16_gate_fc1", out_q=Q_ACT) if (has_low16 or has_gate) else None
+        low16_fc1 = None
+        low16_fc2 = qlin(model.low16_head_out, "low16_fc2", out_q=Q_LOGIT) if has_low16 else None
+        gate_fc1 = None
+        gate_fc2 = qlin(model.ent_gate_out, "gate_fc2", out_q=Q_LOGIT) if has_gate else None
+    else:
+        has_low16 = hasattr(model, "low16_head") and model.low16_head is not None
+        has_gate = hasattr(model, "ent_gate") and model.ent_gate is not None
+        low16_gate_fc1 = None
+        low16_fc1 = qlin(model.low16_head[0], "low16_fc1", out_q=Q_ACT) if has_low16 else None
+        low16_fc2 = qlin(model.low16_head[2], "low16_fc2", out_q=Q_LOGIT) if has_low16 else None
+        gate_fc1 = qlin(model.ent_gate[0], "gate_fc1", out_q=Q_ACT) if has_gate else None
+        gate_fc2 = qlin(model.ent_gate[2], "gate_fc2", out_q=Q_LOGIT) if has_gate else None
 
     return IntHydraModel(
         d_model=d_model, d_inner=d_inner, d_state=d_state, dt_rank=dt_rank, d_conv=d_conv,
         K=K, vocab_size=V, msb_first=msb_first,
         has_zero_head=has_zero, has_low16_head=has_low16, has_ent_gate=has_gate,
+        shared_low16_gate=shared_l16_gate,
         ent_gate_thresh_q8=int(round(ent_gate_thresh_bits * (1 << Q_LOGIT))),
         byte_embed_q10=byte_embed_q10, bos_embed_q10=bos_embed_q10,
         chunk_proj=qlin(model.chunk_proj, "chunk_proj"),
-        ln1_g=to_q10_i16(blk.ln1.weight), ln1_b=to_q10_i16(blk.ln1.bias),
-        in_proj=qlin(mamba.in_proj, "in_proj"),
-        conv_w_q=conv_w_q, conv_mul=conv_mul, conv_b_q=conv_b_q,
-        x_proj=qlin(mamba.x_proj, "x_proj"),
-        dt_proj=qlin(mamba.dt_proj, "dt_proj"),
-        A_neg_q10=A_neg_q10, D_q10=D_q10,
-        out_proj=qlin(mamba.out_proj, "out_proj"),
-        ln2_g=to_q10_i16(blk.ln2.weight), ln2_b=to_q10_i16(blk.ln2.bias),
-        ff1=qlin(blk.ff[0], "ff1"), ff2=qlin(blk.ff[2], "ff2"),
+        blocks=blocks_int,
         bnorm_g=to_q10_i16(model.backbone_norm.weight), bnorm_b=to_q10_i16(model.backbone_norm.bias),
         head_fc1=head_fc1, head_fc2=head_fc2,
         zero_fc1=zero_fc1, zero_fc2=zero_fc2,
+        low16_gate_fc1=low16_gate_fc1,
         low16_fc1=low16_fc1, low16_fc2=low16_fc2,
         gate_fc1=gate_fc1, gate_fc2=gate_fc2,
     )
@@ -577,33 +630,43 @@ def quantize_hydra_from_torch(
 
 def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[str, int]:
     """Calibrate per-layer integer right-shifts for W8A8 mode on a calibration slice (so max|x| <= 127).
-    Explicitly captures dt_proj input from x_proj output slice [..., :dt_rank] because mambapy.ssm()
-    multiplies dt_proj.weight directly without invoking dt_proj.__call__."""
+    Supports multi-layer HydraBOA/GatedHydraBOA (blk{l}.* keys + legacy unprefixed aliases for blk0)
+    and both shared-trunk and separate low16/ent_gate routers."""
     max_abs: dict[str, float] = {}
     hooks = []
 
-    def reg(mod: nn.Module, name: str):
+    def reg(mod: nn.Module, name: str, alias: Optional[str] = None):
         def hook(_m, inp, _out):
             v = float(inp[0].detach().abs().max().item())
             max_abs[name] = max(max_abs.get(name, 0.0), v)
+            if alias is not None:
+                max_abs[alias] = max(max_abs.get(alias, 0.0), v)
         hooks.append(mod.register_forward_hook(hook))
 
-    blk = model.blocks[0]
-    mamba = blk.mamba
-    dt_rank = int(mamba.config.dt_rank)
-
-    def x_proj_hook(_m, inp, out):
-        v_in = float(inp[0].detach().abs().max().item())
-        max_abs["x_proj"] = max(max_abs.get("x_proj", 0.0), v_in)
-        v_dt_in = float(out[..., :dt_rank].detach().abs().max().item())
-        max_abs["dt_proj"] = max(max_abs.get("dt_proj", 0.0), v_dt_in)
-
     reg(model.chunk_proj, "chunk_proj")
-    reg(mamba.in_proj, "in_proj")
-    hooks.append(mamba.x_proj.register_forward_hook(x_proj_hook))
-    reg(mamba.out_proj, "out_proj")
-    reg(blk.ff[0], "ff1")
-    reg(blk.ff[2], "ff2")
+    for l_idx, blk in enumerate(model.blocks):
+        mamba = blk.mamba
+        dt_rank = int(mamba.config.dt_rank)
+        pfx = f"blk{l_idx}."
+        al = (lambda n: n) if l_idx == 0 else (lambda n: None)
+
+        def make_x_proj_hook(prefix: str, is_first: bool, dtr: int):
+            def x_proj_hook(_m, inp, out):
+                v_in = float(inp[0].detach().abs().max().item())
+                v_dt_in = float(out[..., :dtr].detach().abs().max().item())
+                max_abs[f"{prefix}x_proj"] = max(max_abs.get(f"{prefix}x_proj", 0.0), v_in)
+                max_abs[f"{prefix}dt_proj"] = max(max_abs.get(f"{prefix}dt_proj", 0.0), v_dt_in)
+                if is_first:
+                    max_abs["x_proj"] = max(max_abs.get("x_proj", 0.0), v_in)
+                    max_abs["dt_proj"] = max(max_abs.get("dt_proj", 0.0), v_dt_in)
+            return x_proj_hook
+
+        reg(mamba.in_proj, f"{pfx}in_proj", alias=al("in_proj"))
+        hooks.append(mamba.x_proj.register_forward_hook(make_x_proj_hook(pfx, l_idx == 0, dt_rank)))
+        reg(mamba.out_proj, f"{pfx}out_proj", alias=al("out_proj"))
+        reg(blk.ff[0], f"{pfx}ff1", alias=al("ff1"))
+        reg(blk.ff[2], f"{pfx}ff2", alias=al("ff2"))
+
     for k in range(model.K):
         reg(model.heads[k][0], f"head{k}_fc1")
         reg(model.heads[k][2], f"head{k}_fc2")
@@ -611,12 +674,20 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
     if hasattr(model, "zero_head") and model.zero_head is not None:
         reg(model.zero_head[0], "zero_fc1")
         reg(model.zero_head[2], "zero_fc2")
-    if hasattr(model, "low16_head") and model.low16_head is not None:
-        reg(model.low16_head[0], "low16_fc1")
-        reg(model.low16_head[2], "low16_fc2")
-    if hasattr(model, "ent_gate") and model.ent_gate is not None:
-        reg(model.ent_gate[0], "gate_fc1")
-        reg(model.ent_gate[2], "gate_fc2")
+    if bool(getattr(model, "shared_low16_gate", False)):
+        if getattr(model, "low16_gate_trunk", None) is not None:
+            reg(model.low16_gate_trunk[0], "low16_gate_fc1")
+        if getattr(model, "low16_head_out", None) is not None:
+            reg(model.low16_head_out, "low16_fc2")
+        if getattr(model, "ent_gate_out", None) is not None:
+            reg(model.ent_gate_out, "gate_fc2")
+    else:
+        if hasattr(model, "low16_head") and model.low16_head is not None:
+            reg(model.low16_head[0], "low16_fc1")
+            reg(model.low16_head[2], "low16_fc2")
+        if hasattr(model, "ent_gate") and model.ent_gate is not None:
+            reg(model.ent_gate[0], "gate_fc1")
+            reg(model.ent_gate[2], "gate_fc2")
 
     model.eval()
     with torch.inference_mode():
@@ -715,15 +786,22 @@ def _write_qlinear(buf: bytearray, ql: QLinear):
 
 
 def export_int_model(im: IntHydraModel, path: Path) -> bytes:
-    """Serialize frozen IntHydraModel (weights, scales, LUTs, threshold) into binary .ihm."""
+    """Serialize frozen IntHydraModel into binary .ihm (IHM1 for legacy 1-layer unshared,
+    IHM2 for multi-layer num_layers>=1 or shared low16+gate trunk)."""
     buf = bytearray()
+    use_v2 = (len(im.blocks) > 1) or bool(im.shared_low16_gate)
     flags = (
         (1 if im.msb_first else 0)
         | (2 if im.has_zero_head else 0)
         | (4 if im.has_low16_head else 0)
         | (8 if im.has_ent_gate else 0)
+        | (16 if (use_v2 and im.shared_low16_gate) else 0)
     )
-    buf += IHM_MAGIC
+    if use_v2:
+        buf += IHM2_MAGIC
+        buf += struct.pack("<I", len(im.blocks))
+    else:
+        buf += IHM_MAGIC
     buf += struct.pack(
         "<IIIIIIIIi",
         im.d_model, im.d_inner, im.d_state, im.dt_rank, im.d_conv,
@@ -733,24 +811,26 @@ def export_int_model(im: IntHydraModel, path: Path) -> bytes:
     buf += np.ascontiguousarray(im.bos_embed_q10, dtype="<i2").tobytes()
 
     _write_qlinear(buf, im.chunk_proj)
-    buf += np.ascontiguousarray(im.ln1_g, dtype="<i2").tobytes()
-    buf += np.ascontiguousarray(im.ln1_b, dtype="<i2").tobytes()
-    _write_qlinear(buf, im.in_proj)
+    for blk in im.blocks:
+        buf += np.ascontiguousarray(blk.ln1_g, dtype="<i2").tobytes()
+        buf += np.ascontiguousarray(blk.ln1_b, dtype="<i2").tobytes()
+        _write_qlinear(buf, blk.in_proj)
 
-    buf += np.ascontiguousarray(im.conv_w_q, dtype="<i1").tobytes()
-    buf += np.ascontiguousarray(im.conv_mul, dtype="<i4").tobytes()
-    buf += np.ascontiguousarray(im.conv_b_q, dtype="<i4").tobytes()
+        buf += np.ascontiguousarray(blk.conv_w_q, dtype="<i1").tobytes()
+        buf += np.ascontiguousarray(blk.conv_mul, dtype="<i4").tobytes()
+        buf += np.ascontiguousarray(blk.conv_b_q, dtype="<i4").tobytes()
 
-    _write_qlinear(buf, im.x_proj)
-    _write_qlinear(buf, im.dt_proj)
-    buf += np.ascontiguousarray(im.A_neg_q10, dtype="<i4").tobytes()
-    buf += np.ascontiguousarray(im.D_q10, dtype="<i2").tobytes()
-    _write_qlinear(buf, im.out_proj)
+        _write_qlinear(buf, blk.x_proj)
+        _write_qlinear(buf, blk.dt_proj)
+        buf += np.ascontiguousarray(blk.A_neg_q10, dtype="<i4").tobytes()
+        buf += np.ascontiguousarray(blk.D_q10, dtype="<i2").tobytes()
+        _write_qlinear(buf, blk.out_proj)
 
-    buf += np.ascontiguousarray(im.ln2_g, dtype="<i2").tobytes()
-    buf += np.ascontiguousarray(im.ln2_b, dtype="<i2").tobytes()
-    _write_qlinear(buf, im.ff1)
-    _write_qlinear(buf, im.ff2)
+        buf += np.ascontiguousarray(blk.ln2_g, dtype="<i2").tobytes()
+        buf += np.ascontiguousarray(blk.ln2_b, dtype="<i2").tobytes()
+        _write_qlinear(buf, blk.ff1)
+        _write_qlinear(buf, blk.ff2)
+
     buf += np.ascontiguousarray(im.bnorm_g, dtype="<i2").tobytes()
     buf += np.ascontiguousarray(im.bnorm_b, dtype="<i2").tobytes()
 
@@ -761,12 +841,20 @@ def export_int_model(im: IntHydraModel, path: Path) -> bytes:
     if im.has_zero_head:
         _write_qlinear(buf, im.zero_fc1)
         _write_qlinear(buf, im.zero_fc2)
-    if im.has_low16_head:
-        _write_qlinear(buf, im.low16_fc1)
-        _write_qlinear(buf, im.low16_fc2)
-    if im.has_ent_gate:
-        _write_qlinear(buf, im.gate_fc1)
-        _write_qlinear(buf, im.gate_fc2)
+    if use_v2 and im.shared_low16_gate:
+        if im.has_low16_head or im.has_ent_gate:
+            _write_qlinear(buf, im.low16_gate_fc1)
+        if im.has_low16_head:
+            _write_qlinear(buf, im.low16_fc2)
+        if im.has_ent_gate:
+            _write_qlinear(buf, im.gate_fc2)
+    else:
+        if im.has_low16_head:
+            _write_qlinear(buf, im.low16_fc1)
+            _write_qlinear(buf, im.low16_fc2)
+        if im.has_ent_gate:
+            _write_qlinear(buf, im.gate_fc1)
+            _write_qlinear(buf, im.gate_fc2)
 
     # Append serialized LUTs so C++ has zero float generation
     buf += np.ascontiguousarray(im.luts["silu_lut"], dtype="<i2").tobytes()

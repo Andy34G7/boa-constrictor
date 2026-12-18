@@ -18,19 +18,19 @@
 using namespace ih;
 
 struct BackboneState {
-    std::vector<int16_t> conv_buf; // [ED * (d_conv - 1)]
-    std::vector<int32_t> h_q16;    // [ED * N]
+    std::vector<int16_t> conv_buf; // [num_layers * ED * (d_conv - 1)]
+    std::vector<int32_t> h_q16;    // [num_layers * ED * N]
 
     void reset(const IntHydraModelHost& m) {
-        conv_buf.assign(static_cast<size_t>(m.d_inner) * (m.d_conv - 1), 0);
-        h_q16.assign(static_cast<size_t>(m.d_inner) * m.d_state, 0);
+        conv_buf.assign(static_cast<size_t>(m.num_layers) * m.d_inner * (m.d_conv - 1), 0);
+        h_q16.assign(static_cast<size_t>(m.num_layers) * m.d_inner * m.d_state, 0);
     }
 };
 
 static void step_backbone(const IntHydraModelHost& m, const uint8_t* prev_word, BackboneState& st, int16_t* H_out) {
     const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv;
     int16_t x[256], ln1_out[256], xz[1024], xs[512], zs[512], deltaBC[128], dt_pre[512];
-    int16_t y_ssm[512], gated[512], m_out[256], ln2_out[256], ff_h[1024], ff_out[256], blk_out[256];
+    int16_t y_ssm[512], gated[512], m_out[256], ln2_out[256], ff_h[1024], ff_out[256];
     int16_t c_in[1024];
 
     if (prev_word == nullptr) {
@@ -42,61 +42,67 @@ static void step_backbone(const IntHydraModelHost& m, const uint8_t* prev_word, 
         m.chunk_proj.forward_row(c_in, x);
     }
 
-    int_layernorm_row(x, m.ln1_g.data(), m.ln1_b.data(), ln1_out, D);
-    m.in_proj.forward_row(ln1_out, xz);
-    const int16_t* x_b = xz;
-    const int16_t* z_b = xz + ED;
+    for (uint32_t l = 0; l < m.num_layers; ++l) {
+        const MambaBlockHost& blk = m.blocks[l];
+        int16_t* l_conv = st.conv_buf.data() + static_cast<size_t>(l) * ED * (DC - 1);
+        int32_t* l_hq16 = st.h_q16.data() + static_cast<size_t>(l) * ED * N;
 
-    for (uint32_t ed = 0; ed < ED; ++ed) {
-        int16_t* cb = st.conv_buf.data() + ed * (DC - 1);
-        const int8_t* cw = m.conv_w_q.data() + ed * DC;
-        int64_t acc = 0;
-        for (uint32_t tap = 0; tap < DC - 1; ++tap) {
-            acc += static_cast<int64_t>(cb[tap]) * static_cast<int64_t>(cw[tap]);
+        int_layernorm_row(x, blk.ln1_g.data(), blk.ln1_b.data(), ln1_out, D);
+        blk.in_proj.forward_row(ln1_out, xz);
+        const int16_t* x_b = xz;
+        const int16_t* z_b = xz + ED;
+
+        for (uint32_t ed = 0; ed < ED; ++ed) {
+            int16_t* cb = l_conv + ed * (DC - 1);
+            const int8_t* cw = blk.conv_w_q.data() + ed * DC;
+            int64_t acc = 0;
+            for (uint32_t tap = 0; tap < DC - 1; ++tap) {
+                acc += static_cast<int64_t>(cb[tap]) * static_cast<int64_t>(cw[tap]);
+            }
+            acc += static_cast<int64_t>(x_b[ed]) * static_cast<int64_t>(cw[DC - 1]);
+            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(blk.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(blk.conv_b_q[ed]));
+            xs[ed] = lut_silu(xc, m.silu_lut.data());
+            zs[ed] = lut_silu(z_b[ed], m.silu_lut.data());
+            for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) cb[tap] = cb[tap + 1];
+            cb[DC - 2] = x_b[ed];
         }
-        acc += static_cast<int64_t>(x_b[ed]) * static_cast<int64_t>(cw[DC - 1]);
-        int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
-        xs[ed] = lut_silu(xc, m.silu_lut.data());
-        zs[ed] = lut_silu(z_b[ed], m.silu_lut.data());
-        for (uint32_t tap = 0; tap + 1 < DC - 1; ++tap) cb[tap] = cb[tap + 1];
-        cb[DC - 2] = x_b[ed];
-    }
 
-    m.x_proj.forward_row(xs, deltaBC);
-    m.dt_proj.forward_row(deltaBC, dt_pre);
-    const int16_t* B_q10 = deltaBC + R;
-    const int16_t* C_q10 = deltaBC + R + N;
+        blk.x_proj.forward_row(xs, deltaBC);
+        blk.dt_proj.forward_row(deltaBC, dt_pre);
+        const int16_t* B_q10 = deltaBC + R;
+        const int16_t* C_q10 = deltaBC + R + N;
 
-    for (uint32_t ed = 0; ed < ED; ++ed) {
-        int64_t dt_q14 = lut_softplus(dt_pre[ed], m.softplus_lut.data());
-        int32_t* h_row = st.h_q16.data() + ed * N;
-        const int32_t* A_row = m.A_neg_q10.data() + ed * N;
-        int64_t x_val = static_cast<int64_t>(xs[ed]);
-        int64_t y_sum = 0;
-        for (uint32_t n = 0; n < N; ++n) {
-            int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
-            if (u_q12 < 0) u_q12 = 0;
-            if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-            int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
-            int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
-            int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
-            int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
-            int32_t h_new = clamp_i32_sym(h_raw);
-            h_row[n] = h_new;
-            y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+        for (uint32_t ed = 0; ed < ED; ++ed) {
+            int64_t dt_q14 = lut_softplus(dt_pre[ed], m.softplus_lut.data());
+            int32_t* h_row = l_hq16 + ed * N;
+            const int32_t* A_row = blk.A_neg_q10.data() + ed * N;
+            int64_t x_val = static_cast<int64_t>(xs[ed]);
+            int64_t y_sum = 0;
+            for (uint32_t n = 0; n < N; ++n) {
+                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+                if (u_q12 < 0) u_q12 = 0;
+                if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
+                int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+                int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
+                int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
+                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
+                int32_t h_new = clamp_i32_sym(h_raw);
+                h_row[n] = h_new;
+                y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+            }
+            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(blk.D_q10[ed]) * x_val, 10);
+            y_ssm[ed] = clamp_i16(yt);
+            gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm[ed]) * static_cast<int64_t>(zs[ed]), Q_ACT));
         }
-        int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(m.D_q10[ed]) * x_val, 10);
-        y_ssm[ed] = clamp_i16(yt);
-        gated[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm[ed]) * static_cast<int64_t>(zs[ed]), Q_ACT));
-    }
 
-    m.out_proj.forward_row(gated, m_out);
-    int_layernorm_row(m_out, m.ln2_g.data(), m.ln2_b.data(), ln2_out, D);
-    m.ff1.forward_row(ln2_out, ff_h);
-    for (uint32_t i = 0; i < 4 * D; ++i) ff_h[i] = lut_gelu(ff_h[i], m.gelu_lut.data());
-    m.ff2.forward_row(ff_h, ff_out);
-    for (uint32_t i = 0; i < D; ++i) blk_out[i] = clamp_i16(static_cast<int64_t>(x[i]) + static_cast<int64_t>(ff_out[i]));
-    int_layernorm_row(blk_out, m.bnorm_g.data(), m.bnorm_b.data(), H_out, D);
+        blk.out_proj.forward_row(gated, m_out);
+        int_layernorm_row(m_out, blk.ln2_g.data(), blk.ln2_b.data(), ln2_out, D);
+        blk.ff1.forward_row(ln2_out, ff_h);
+        for (uint32_t i = 0; i < 4 * D; ++i) ff_h[i] = lut_gelu(ff_h[i], m.gelu_lut.data());
+        blk.ff2.forward_row(ff_h, ff_out);
+        for (uint32_t i = 0; i < D; ++i) x[i] = clamp_i16(static_cast<int64_t>(x[i]) + static_cast<int64_t>(ff_out[i]));
+    }
+    int_layernorm_row(x, m.bnorm_g.data(), m.bnorm_b.data(), H_out, D);
 }
 
 static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* words_model_order, int T, std::vector<int16_t>& H_all) {
@@ -116,97 +122,96 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
     }
 
     std::vector<int16_t> ln1_seq(static_cast<size_t>(T) * D);
-    for (int t = 0; t < T; ++t) {
-        int_layernorm_row(x_seq.data() + t * D, m.ln1_g.data(), m.ln1_b.data(), ln1_seq.data() + t * D, D);
-    }
-
     std::vector<int16_t> xz_seq(static_cast<size_t>(T) * 2 * ED);
-    m.in_proj.forward_batch(ln1_seq.data(), xz_seq.data(), T);
-
     std::vector<int16_t> xs_seq(static_cast<size_t>(T) * ED);
     std::vector<int16_t> zs_seq(static_cast<size_t>(T) * ED);
-    for (int t = 0; t < T; ++t) {
-        const int16_t* z_t = xz_seq.data() + static_cast<size_t>(t) * 2 * ED + ED;
-        for (uint32_t ed = 0; ed < ED; ++ed) {
-            const int8_t* cw = m.conv_w_q.data() + ed * DC;
-            int64_t acc = 0;
-            for (uint32_t tap = 0; tap < DC; ++tap) {
-                int src_t = t - static_cast<int>(DC - 1 - tap);
-                int16_t xv = (src_t >= 0) ? xz_seq[static_cast<size_t>(src_t) * 2 * ED + ed] : 0;
-                acc += static_cast<int64_t>(xv) * static_cast<int64_t>(cw[tap]);
-            }
-            int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(m.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(m.conv_b_q[ed]));
-            xs_seq[static_cast<size_t>(t) * ED + ed] = lut_silu(xc, m.silu_lut.data());
-            zs_seq[static_cast<size_t>(t) * ED + ed] = lut_silu(z_t[ed], m.silu_lut.data());
-        }
-    }
-
     std::vector<int16_t> deltaBC_seq(static_cast<size_t>(T) * (R + 2 * N));
-    m.x_proj.forward_batch(xs_seq.data(), deltaBC_seq.data(), T);
-
     std::vector<int16_t> dt_in(static_cast<size_t>(T) * R);
-    for (int t = 0; t < T; ++t) {
-        std::memcpy(dt_in.data() + t * R, deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N), R * sizeof(int16_t));
-    }
     std::vector<int16_t> dt_pre_seq(static_cast<size_t>(T) * ED);
-    m.dt_proj.forward_batch(dt_in.data(), dt_pre_seq.data(), T);
-
     std::vector<int32_t> h_q16(static_cast<size_t>(ED) * N, 0);
     std::vector<int16_t> gated_seq(static_cast<size_t>(T) * ED);
-    for (int t = 0; t < T; ++t) {
-        const int16_t* B_q10 = deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N) + R;
-        const int16_t* C_q10 = B_q10 + N;
-        const int16_t* xs_t = xs_seq.data() + static_cast<size_t>(t) * ED;
-        const int16_t* zs_t = zs_seq.data() + static_cast<size_t>(t) * ED;
-        const int16_t* dt_t = dt_pre_seq.data() + static_cast<size_t>(t) * ED;
-        int16_t* g_t = gated_seq.data() + static_cast<size_t>(t) * ED;
+    std::vector<int16_t> m_out_seq(static_cast<size_t>(T) * D);
+    std::vector<int16_t> ln2_seq(static_cast<size_t>(T) * D);
+    std::vector<int16_t> ff_h_seq(static_cast<size_t>(T) * 4 * D);
+    std::vector<int16_t> ff_out_seq(static_cast<size_t>(T) * D);
 
-        for (uint32_t ed = 0; ed < ED; ++ed) {
-            int64_t dt_q14 = lut_softplus(dt_t[ed], m.softplus_lut.data());
-            int32_t* h_row = h_q16.data() + ed * N;
-            const int32_t* A_row = m.A_neg_q10.data() + ed * N;
-            int64_t x_val = static_cast<int64_t>(xs_t[ed]);
-            int64_t y_sum = 0;
-            for (uint32_t n = 0; n < N; ++n) {
-                int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
-                if (u_q12 < 0) u_q12 = 0;
-                if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
-                int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
-                int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
-                int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
-                int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
-                int32_t h_new = clamp_i32_sym(h_raw);
-                h_row[n] = h_new;
-                y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+    for (uint32_t l = 0; l < m.num_layers; ++l) {
+        const MambaBlockHost& blk = m.blocks[l];
+        for (int t = 0; t < T; ++t) {
+            int_layernorm_row(x_seq.data() + t * D, blk.ln1_g.data(), blk.ln1_b.data(), ln1_seq.data() + t * D, D);
+        }
+        blk.in_proj.forward_batch(ln1_seq.data(), xz_seq.data(), T);
+
+        for (int t = 0; t < T; ++t) {
+            const int16_t* z_t = xz_seq.data() + static_cast<size_t>(t) * 2 * ED + ED;
+            for (uint32_t ed = 0; ed < ED; ++ed) {
+                const int8_t* cw = blk.conv_w_q.data() + ed * DC;
+                int64_t acc = 0;
+                for (uint32_t tap = 0; tap < DC; ++tap) {
+                    int src_t = t - static_cast<int>(DC - 1 - tap);
+                    int16_t xv = (src_t >= 0) ? xz_seq[static_cast<size_t>(src_t) * 2 * ED + ed] : 0;
+                    acc += static_cast<int64_t>(xv) * static_cast<int64_t>(cw[tap]);
+                }
+                int16_t xc = clamp_i16(q_shift_round(acc * static_cast<int64_t>(blk.conv_mul[ed]), REQ_SHIFT) + static_cast<int64_t>(blk.conv_b_q[ed]));
+                xs_seq[static_cast<size_t>(t) * ED + ed] = lut_silu(xc, m.silu_lut.data());
+                zs_seq[static_cast<size_t>(t) * ED + ed] = lut_silu(z_t[ed], m.silu_lut.data());
             }
-            int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(m.D_q10[ed]) * x_val, 10);
-            int16_t y_ssm = clamp_i16(yt);
-            g_t[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(zs_t[ed]), Q_ACT));
+        }
+
+        blk.x_proj.forward_batch(xs_seq.data(), deltaBC_seq.data(), T);
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(dt_in.data() + t * R, deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N), R * sizeof(int16_t));
+        }
+        blk.dt_proj.forward_batch(dt_in.data(), dt_pre_seq.data(), T);
+
+        std::fill(h_q16.begin(), h_q16.end(), 0);
+        for (int t = 0; t < T; ++t) {
+            const int16_t* B_q10 = deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N) + R;
+            const int16_t* C_q10 = B_q10 + N;
+            const int16_t* xs_t = xs_seq.data() + static_cast<size_t>(t) * ED;
+            const int16_t* zs_t = zs_seq.data() + static_cast<size_t>(t) * ED;
+            const int16_t* dt_t = dt_pre_seq.data() + static_cast<size_t>(t) * ED;
+            int16_t* g_t = gated_seq.data() + static_cast<size_t>(t) * ED;
+
+            for (uint32_t ed = 0; ed < ED; ++ed) {
+                int64_t dt_q14 = lut_softplus(dt_t[ed], m.softplus_lut.data());
+                int32_t* h_row = h_q16.data() + ed * N;
+                const int32_t* A_row = blk.A_neg_q10.data() + ed * N;
+                int64_t x_val = static_cast<int64_t>(xs_t[ed]);
+                int64_t y_sum = 0;
+                for (uint32_t n = 0; n < N; ++n) {
+                    int64_t u_q12 = q_shift_round(dt_q14 * static_cast<int64_t>(A_row[n]), 12);
+                    if (u_q12 < 0) u_q12 = 0;
+                    if (u_q12 >= EXP_NEG_LEN) u_q12 = EXP_NEG_LEN - 1;
+                    int64_t dA_q16 = static_cast<int64_t>(m.exp_neg_lut[u_q12]);
+                    int64_t dB_q14 = q_shift_round(dt_q14 * static_cast<int64_t>(B_q10[n]), 10);
+                    int64_t dBx_q16 = q_shift_round(dB_q14 * x_val, 8);
+                    int64_t h_raw = q_shift_round(dA_q16 * static_cast<int64_t>(h_row[n]), 16) + dBx_q16;
+                    int32_t h_new = clamp_i32_sym(h_raw);
+                    h_row[n] = h_new;
+                    y_sum += static_cast<int64_t>(h_new) * static_cast<int64_t>(C_q10[n]);
+                }
+                int64_t yt = q_shift_round(y_sum, 16) + q_shift_round(static_cast<int64_t>(blk.D_q10[ed]) * x_val, 10);
+                int16_t y_ssm = clamp_i16(yt);
+                g_t[ed] = clamp_i16(q_shift_round(static_cast<int64_t>(y_ssm) * static_cast<int64_t>(zs_t[ed]), Q_ACT));
+            }
+        }
+
+        blk.out_proj.forward_batch(gated_seq.data(), m_out_seq.data(), T);
+        for (int t = 0; t < T; ++t) {
+            int_layernorm_row(m_out_seq.data() + t * D, blk.ln2_g.data(), blk.ln2_b.data(), ln2_seq.data() + t * D, D);
+        }
+        blk.ff1.forward_batch(ln2_seq.data(), ff_h_seq.data(), T);
+        for (size_t i = 0; i < ff_h_seq.size(); ++i) ff_h_seq[i] = lut_gelu(ff_h_seq[i], m.gelu_lut.data());
+        blk.ff2.forward_batch(ff_h_seq.data(), ff_out_seq.data(), T);
+        for (size_t i = 0; i < x_seq.size(); ++i) {
+            x_seq[i] = clamp_i16(static_cast<int64_t>(x_seq[i]) + static_cast<int64_t>(ff_out_seq[i]));
         }
     }
-
-    std::vector<int16_t> m_out_seq(static_cast<size_t>(T) * D);
-    m.out_proj.forward_batch(gated_seq.data(), m_out_seq.data(), T);
-
-    std::vector<int16_t> ln2_seq(static_cast<size_t>(T) * D);
-    for (int t = 0; t < T; ++t) {
-        int_layernorm_row(m_out_seq.data() + t * D, m.ln2_g.data(), m.ln2_b.data(), ln2_seq.data() + t * D, D);
-    }
-
-    std::vector<int16_t> ff_h_seq(static_cast<size_t>(T) * 4 * D);
-    m.ff1.forward_batch(ln2_seq.data(), ff_h_seq.data(), T);
-    for (size_t i = 0; i < ff_h_seq.size(); ++i) ff_h_seq[i] = lut_gelu(ff_h_seq[i], m.gelu_lut.data());
-
-    std::vector<int16_t> ff_out_seq(static_cast<size_t>(T) * D);
-    m.ff2.forward_batch(ff_h_seq.data(), ff_out_seq.data(), T);
 
     H_all.resize(static_cast<size_t>(T) * D);
-    std::vector<int16_t> blk_row(D);
     for (int t = 0; t < T; ++t) {
-        for (uint32_t i = 0; i < D; ++i) {
-            blk_row[i] = clamp_i16(static_cast<int64_t>(x_seq[t * D + i]) + static_cast<int64_t>(ff_out_seq[t * D + i]));
-        }
-        int_layernorm_row(blk_row.data(), m.bnorm_g.data(), m.bnorm_b.data(), H_all.data() + t * D, D);
+        int_layernorm_row(x_seq.data() + t * D, m.bnorm_g.data(), m.bnorm_b.data(), H_all.data() + t * D, D);
     }
 }
 
@@ -228,6 +233,16 @@ static inline void eval_zero_head(const IntHydraModelHost& m, const int16_t* H_t
     m.zero_fc1.forward_row(H_t, h1);
     for (uint32_t i = 0; i < D; ++i) if (h1[i] < 0) h1[i] = 0;
     m.zero_fc2.forward_row(h1, logits2);
+}
+
+static inline void eval_shared_low16_gate_trunk(const IntHydraModelHost& m, const int16_t* H_t, const uint8_t* b01, int16_t* h1_out) {
+    const uint32_t D = m.d_model;
+    int16_t inp[1024];
+    std::memcpy(inp, H_t, D * sizeof(int16_t));
+    std::memcpy(inp + D, m.byte_embed_q10.data() + static_cast<size_t>(b01[0]) * D, D * sizeof(int16_t));
+    std::memcpy(inp + 2 * D, m.byte_embed_q10.data() + static_cast<size_t>(b01[1]) * D, D * sizeof(int16_t));
+    m.low16_gate_fc1.forward_row(inp, h1_out);
+    for (uint32_t i = 0; i < D; ++i) if (h1_out[i] < 0) h1_out[i] = 0;
 }
 
 static inline void eval_low16_head(const IntHydraModelHost& m, const int16_t* H_t, const uint8_t* b01, int16_t* logits2) {
@@ -388,8 +403,17 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
         blk.stats.cdf_builds++;
         events.push_back({static_cast<uint16_t>(cdf256[w[1]]), static_cast<uint16_t>(cdf256[w[1] + 1] - cdf256[w[1]])});
 
+        int16_t shared_h1[256];
+        if (m.shared_low16_gate && (m.has_low16_head || m.has_ent_gate)) {
+            eval_shared_low16_gate_trunk(m, H_t, w, shared_h1);
+        }
+
         if (m.has_low16_head) {
-            eval_low16_head(m, H_t, w, logits2);
+            if (m.shared_low16_gate) {
+                m.low16_fc2.forward_row(shared_h1, logits2);
+            } else {
+                eval_low16_head(m, H_t, w, logits2);
+            }
             int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
             blk.stats.cdf_builds++;
             uint32_t is_l16 = (w[2] == 0 && w[3] == 0) ? 1U : 0U;
@@ -403,7 +427,14 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
         }
 
         if (m.has_ent_gate) {
-            int16_t score_q8 = eval_ent_gate(m, H_t, w);
+            int16_t score_q8 = 0;
+            if (m.shared_low16_gate) {
+                int16_t sc[2];
+                m.gate_fc2.forward_row(shared_h1, sc);
+                score_q8 = sc[0];
+            } else {
+                score_q8 = eval_ent_gate(m, H_t, w);
+            }
             if (score_q8 >= m.ent_gate_thresh_q8) {
                 blk.raw_bytes.push_back(w[2]);
                 blk.raw_bytes.push_back(w[3]);
@@ -489,6 +520,7 @@ static bool decode_block(
             }
         }
 
+        int16_t shared_h1[256];
         if (!done_word) {
             eval_head(m, 1, H_t.data(), cur_w, logits256);
             stats.head_exec[1]++;
@@ -499,8 +531,16 @@ static bool decode_block(
             stats.rans_events++;
             cur_w[1] = static_cast<uint8_t>(sym);
 
+            if (m.shared_low16_gate && (m.has_low16_head || m.has_ent_gate)) {
+                eval_shared_low16_gate_trunk(m, H_t.data(), cur_w, shared_h1);
+            }
+
             if (m.has_low16_head) {
-                eval_low16_head(m, H_t.data(), cur_w, logits2);
+                if (m.shared_low16_gate) {
+                    m.low16_fc2.forward_row(shared_h1, logits2);
+                } else {
+                    eval_low16_head(m, H_t.data(), cur_w, logits2);
+                }
                 int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
                 stats.cdf_builds++;
                 uint32_t l16 = 0;
@@ -518,7 +558,14 @@ static bool decode_block(
         }
 
         if (!done_word && m.has_ent_gate) {
-            int16_t score_q8 = eval_ent_gate(m, H_t.data(), cur_w);
+            int16_t score_q8 = 0;
+            if (m.shared_low16_gate) {
+                int16_t sc[2];
+                m.gate_fc2.forward_row(shared_h1, sc);
+                score_q8 = sc[0];
+            } else {
+                score_q8 = eval_ent_gate(m, H_t.data(), cur_w);
+            }
             if (score_q8 >= m.ent_gate_thresh_q8) {
                 if (raw_pos + 2 > n_raw_bytes) return false;
                 cur_w[2] = raw_bytes[raw_pos++];

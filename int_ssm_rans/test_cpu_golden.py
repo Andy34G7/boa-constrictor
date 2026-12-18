@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from hydra_model import HydraBOA
+from gated_hydra import GatedHydraBOA
 from int_hydra_core import (
     QLinear,
     calibrate_act_rshifts,
@@ -207,6 +208,42 @@ def main():
                 py_wtr, _ = python_build_event_trace(wim, fix_bytes, block_bytes=64)
                 assert py_wtr == wtr.read_bytes()
         print("[PASS] Width-scaling UBSan parity: D=128 (ED=256) & D=256 (ED=512) W8A16/W8A8 prefill==stream==Python==C++")
+
+        # IHM2 Multi-layer (num_layers=2) + Shared-Trunk low16+gate UBSan & Python==C++ parity!
+        for n_lay in (1, 2):
+            torch.manual_seed(200 + n_lay)
+            gm = GatedHydraBOA(d_model=64, num_layers=n_lay, vocab_size=256, K=4, shared_low16_gate=True)
+            gm.eval()
+            x_gcal = torch.from_numpy(np.frombuffer(fix_bytes[:256], dtype=np.uint8).reshape(4, 64).astype(np.int64))
+            g_shifts = calibrate_act_rshifts(gm, x_gcal)
+            for wmode in ("W8A16_mixed", "W8A8_bulk"):
+                gim = quantize_hydra_from_torch(
+                    gm, mode=wmode, msb_first=True, ent_gate_thresh_bits=0.0,
+                    calib_act_rshift=(g_shifts if wmode == "W8A8_bulk" else None),
+                )
+                gihm = tmp / f"ihm2_L{n_lay}_{wmode}.ihm"
+                export_int_model(gim, gihm)
+                assert gihm.read_bytes()[:4] == b"IHM2"
+                gpre, gstr, gdec, gtr = [tmp / f"ihm2_L{n_lay}_{wmode}.{ext}" for ext in ["pre", "str", "out", "tr"]]
+                run_cli(cli_ubsan, ["encode-prefill", str(gihm), str(tmp / "rich_387B_tail3.in"), str(gpre), "--block-bytes", "64", "--dump-trace", str(gtr)])
+                run_cli(cli_ubsan, ["encode-stream", str(gihm), str(tmp / "rich_387B_tail3.in"), str(gstr), "--block-bytes", "64"])
+                assert gpre.read_bytes() == gstr.read_bytes()
+                run_cli(cli_ubsan, ["decode", str(gihm), str(gpre), str(gdec)])
+                assert gdec.read_bytes() == fix_bytes + b"\x11\x22\x33"
+                py_gtr, _ = python_build_event_trace(gim, fix_bytes + b"\x11\x22\x33", block_bytes=64)
+                assert py_gtr == gtr.read_bytes()
+                # Also test partial flag disable with shared trunk (low16 OFF, ent_gate ON)
+                gim_byp = copy.deepcopy(gim)
+                gim_byp.has_low16_head = False
+                gim_byp.low16_fc2 = None
+                gihm_b = tmp / f"ihm2_L{n_lay}_{wmode}_byp.ihm"
+                export_int_model(gim_byp, gihm_b)
+                run_cli(cli_ubsan, ["encode-prefill", str(gihm_b), str(tmp / "rich_384B.in"), str(gpre), "--block-bytes", "64", "--dump-trace", str(gtr)])
+                run_cli(cli_ubsan, ["decode", str(gihm_b), str(gpre), str(gdec)])
+                assert gdec.read_bytes() == fix_bytes
+                py_btr, _ = python_build_event_trace(gim_byp, fix_bytes, block_bytes=64)
+                assert py_btr == gtr.read_bytes()
+        print("[PASS] IHM2 multi-layer (L=1,2) + shared-trunk low16+gate UBSan & Python==C++ parity (W8A16/W8A8)")
 
         # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():

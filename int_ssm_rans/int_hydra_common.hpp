@@ -322,19 +322,7 @@ struct QLinearHost {
     }
 };
 
-struct IntHydraModelHost {
-    uint32_t d_model = 0, d_inner = 0, d_state = 0, dt_rank = 0, d_conv = 0, K = 0, vocab_size = 0, flags = 0;
-    int32_t ent_gate_thresh_q8 = 0;
-    bool msb_first = false;
-    bool has_zero_head = false;
-    bool has_low16_head = false;
-    bool has_ent_gate = false;
-    uint64_t model_hash = 0;
-    size_t model_file_bytes = 0;
-
-    std::vector<int16_t> byte_embed_q10;
-    std::vector<int16_t> bos_embed_q10;
-    QLinearHost chunk_proj;
+struct MambaBlockHost {
     std::vector<int16_t> ln1_g, ln1_b;
     QLinearHost in_proj;
     std::vector<int8_t> conv_w_q;
@@ -345,10 +333,30 @@ struct IntHydraModelHost {
     QLinearHost out_proj;
     std::vector<int16_t> ln2_g, ln2_b;
     QLinearHost ff1, ff2;
+};
+
+struct IntHydraModelHost {
+    uint32_t model_version = 1;
+    uint32_t num_layers = 1;
+    uint32_t d_model = 0, d_inner = 0, d_state = 0, dt_rank = 0, d_conv = 0, K = 0, vocab_size = 0, flags = 0;
+    int32_t ent_gate_thresh_q8 = 0;
+    bool msb_first = false;
+    bool has_zero_head = false;
+    bool has_low16_head = false;
+    bool has_ent_gate = false;
+    bool shared_low16_gate = false;
+    uint64_t model_hash = 0;
+    size_t model_file_bytes = 0;
+
+    std::vector<int16_t> byte_embed_q10;
+    std::vector<int16_t> bos_embed_q10;
+    QLinearHost chunk_proj;
+    std::vector<MambaBlockHost> blocks;
     std::vector<int16_t> bnorm_g, bnorm_b;
 
     std::vector<QLinearHost> head_fc1, head_fc2;
     QLinearHost zero_fc1, zero_fc2;
+    QLinearHost low16_gate_fc1; // Shared 3D->D ReLU trunk when shared_low16_gate==true
     QLinearHost low16_fc1, low16_fc2;
     QLinearHost gate_fc1, gate_fc2;
 
@@ -450,9 +458,22 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     ByteReader r{raw.data(), 0, sz};
     uint8_t magic[4];
     r.read_bytes(magic, 4);
-    if (std::memcmp(magic, "IHM1", 4) != 0) throw std::runtime_error("Bad IHM1 magic");
 
     IntHydraModelHost m;
+    if (std::memcmp(magic, "IHM2", 4) == 0) {
+        m.model_version = 2;
+        r.read_u32(m.num_layers);
+    } else if (std::memcmp(magic, "IHM1", 4) == 0) {
+        m.model_version = 1;
+        m.num_layers = 1;
+    } else {
+        throw std::runtime_error("Bad IHM magic (expected IHM2 or IHM1)");
+    }
+
+    if (m.num_layers == 0 || m.num_layers > 8) {
+        throw std::runtime_error("num_layers must be in [1..8]");
+    }
+
     m.model_hash = fnv1a_64(raw.data(), raw.size());
     m.model_file_bytes = sz;
     r.read_u32(m.d_model);
@@ -481,28 +502,34 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     m.has_zero_head = (m.flags & 2) != 0;
     m.has_low16_head = (m.flags & 4) != 0;
     m.has_ent_gate = (m.flags & 8) != 0;
+    m.shared_low16_gate = (m.model_version >= 2) && ((m.flags & 16) != 0);
 
     r.read_vec_i16(m.byte_embed_q10, static_cast<size_t>(m.vocab_size) * m.d_model);
     r.read_vec_i16(m.bos_embed_q10, m.d_model);
     r.read_qlinear(m.chunk_proj, m.d_model, m.K * m.d_model, "chunk_proj");
-    r.read_vec_i16(m.ln1_g, m.d_model);
-    r.read_vec_i16(m.ln1_b, m.d_model);
-    r.read_qlinear(m.in_proj, 2 * m.d_inner, m.d_model, "in_proj");
 
-    r.read_vec_i8(m.conv_w_q, static_cast<size_t>(m.d_inner) * m.d_conv);
-    r.read_vec_i32(m.conv_mul, m.d_inner);
-    r.read_vec_i32(m.conv_b_q, m.d_inner);
+    m.blocks.resize(m.num_layers);
+    for (uint32_t l = 0; l < m.num_layers; ++l) {
+        MambaBlockHost& blk = m.blocks[l];
+        r.read_vec_i16(blk.ln1_g, m.d_model);
+        r.read_vec_i16(blk.ln1_b, m.d_model);
+        r.read_qlinear(blk.in_proj, 2 * m.d_inner, m.d_model, "in_proj");
 
-    r.read_qlinear(m.x_proj, m.dt_rank + 2 * m.d_state, m.d_inner, "x_proj");
-    r.read_qlinear(m.dt_proj, m.d_inner, m.dt_rank, "dt_proj");
-    r.read_vec_i32(m.A_neg_q10, static_cast<size_t>(m.d_inner) * m.d_state);
-    r.read_vec_i16(m.D_q10, m.d_inner);
-    r.read_qlinear(m.out_proj, m.d_model, m.d_inner, "out_proj");
+        r.read_vec_i8(blk.conv_w_q, static_cast<size_t>(m.d_inner) * m.d_conv);
+        r.read_vec_i32(blk.conv_mul, m.d_inner);
+        r.read_vec_i32(blk.conv_b_q, m.d_inner);
 
-    r.read_vec_i16(m.ln2_g, m.d_model);
-    r.read_vec_i16(m.ln2_b, m.d_model);
-    r.read_qlinear(m.ff1, 4 * m.d_model, m.d_model, "ff1");
-    r.read_qlinear(m.ff2, m.d_model, 4 * m.d_model, "ff2");
+        r.read_qlinear(blk.x_proj, m.dt_rank + 2 * m.d_state, m.d_inner, "x_proj");
+        r.read_qlinear(blk.dt_proj, m.d_inner, m.dt_rank, "dt_proj");
+        r.read_vec_i32(blk.A_neg_q10, static_cast<size_t>(m.d_inner) * m.d_state);
+        r.read_vec_i16(blk.D_q10, m.d_inner);
+        r.read_qlinear(blk.out_proj, m.d_model, m.d_inner, "out_proj");
+
+        r.read_vec_i16(blk.ln2_g, m.d_model);
+        r.read_vec_i16(blk.ln2_b, m.d_model);
+        r.read_qlinear(blk.ff1, 4 * m.d_model, m.d_model, "ff1");
+        r.read_qlinear(blk.ff2, m.d_model, 4 * m.d_model, "ff2");
+    }
     r.read_vec_i16(m.bnorm_g, m.d_model);
     r.read_vec_i16(m.bnorm_b, m.d_model);
 
@@ -516,13 +543,25 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
         r.read_qlinear(m.zero_fc1, m.d_model, m.d_model, "zero_fc1");
         r.read_qlinear(m.zero_fc2, 2, m.d_model, "zero_fc2");
     }
-    if (m.has_low16_head) {
-        r.read_qlinear(m.low16_fc1, m.d_model, 3 * m.d_model, "low16_fc1");
-        r.read_qlinear(m.low16_fc2, 2, m.d_model, "low16_fc2");
-    }
-    if (m.has_ent_gate) {
-        r.read_qlinear(m.gate_fc1, m.d_model, 3 * m.d_model, "gate_fc1");
-        r.read_qlinear(m.gate_fc2, 1, m.d_model, "gate_fc2");
+    if (m.shared_low16_gate) {
+        if (m.has_low16_head || m.has_ent_gate) {
+            r.read_qlinear(m.low16_gate_fc1, m.d_model, 3 * m.d_model, "low16_gate_fc1");
+        }
+        if (m.has_low16_head) {
+            r.read_qlinear(m.low16_fc2, 2, m.d_model, "low16_fc2");
+        }
+        if (m.has_ent_gate) {
+            r.read_qlinear(m.gate_fc2, 1, m.d_model, "gate_fc2");
+        }
+    } else {
+        if (m.has_low16_head) {
+            r.read_qlinear(m.low16_fc1, m.d_model, 3 * m.d_model, "low16_fc1");
+            r.read_qlinear(m.low16_fc2, 2, m.d_model, "low16_fc2");
+        }
+        if (m.has_ent_gate) {
+            r.read_qlinear(m.gate_fc1, m.d_model, 3 * m.d_model, "gate_fc1");
+            r.read_qlinear(m.gate_fc2, 1, m.d_model, "gate_fc2");
+        }
     }
 
     r.read_vec_i16(m.silu_lut, SILU_LEN);
@@ -532,7 +571,7 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     r.read_vec_u32(m.sm_exp_lut, SM_EXP_LEN);
     if (m.sm_exp_lut[0] == 0) throw std::runtime_error("sm_exp_lut[0] must be > 0");
 
-    if (r.pos != r.len) throw std::runtime_error("Trailing bytes in IHM1 model file");
+    if (r.pos != r.len) throw std::runtime_error("Trailing bytes in IHM model file");
     return m;
 }
 

@@ -38,16 +38,36 @@ def to_msb_bytes(raw_u8: np.ndarray) -> np.ndarray:
 
 
 class GatedHydraBOA(HydraBOA):
-    """HydraBOA extended with 3 strictly causal routing heads (detached from backbone)."""
+    """HydraBOA extended with 3 strictly causal routing heads (detached from backbone).
+    When shared_low16_gate=True (default), low16_head and ent_gate share a single 3D->D ReLU trunk
+    so gate evaluation after a low16 miss costs only a 1xD dot product instead of a second 3DxD MLP."""
 
-    def __init__(self, d_model: int = 64, num_layers: int = 1, vocab_size: int = 256, K: int = 4):
+    def __init__(
+        self,
+        d_model: int = 64,
+        num_layers: int = 1,
+        vocab_size: int = 256,
+        K: int = 4,
+        shared_low16_gate: bool = True,
+    ):
         super().__init__(d_model=d_model, num_layers=num_layers, vocab_size=vocab_size, K=K)
+        self.shared_low16_gate = bool(shared_low16_gate)
         # 1) Triggered when decoded w[0] == 0 (L3 == 0): predicts P(w[1]==w[2]==w[3]==0 | H_t)
         self.zero_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(), nn.Linear(d_model, 2))
-        # 2) Triggered after w[0], w[1]: predicts P(w[2]==0 & w[3]==0 | H_t, w[0], w[1])
-        self.low16_head = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.ReLU(), nn.Linear(d_model, 2))
-        # 3) Triggered after w[0], w[1] (post-low16): predicts expected coded bits H(w[2]) + H(w[3])
-        self.ent_gate = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.ReLU(), nn.Linear(d_model, 1))
+        if self.shared_low16_gate:
+            # 2+3) Shared 3D->D ReLU trunk feeding both low16 (2 logits) and ent_gate (1 scalar)
+            self.low16_gate_trunk = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.ReLU())
+            self.low16_head_out = nn.Linear(d_model, 2)
+            self.ent_gate_out = nn.Linear(d_model, 1)
+            self.low16_head = None
+            self.ent_gate = None
+        else:
+            self.low16_gate_trunk = None
+            self.low16_head_out = None
+            self.ent_gate_out = None
+            # Legacy separate trunks
+            self.low16_head = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.ReLU(), nn.Linear(d_model, 2))
+            self.ent_gate = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.ReLU(), nn.Linear(d_model, 1))
 
     def forward_with_gates(self, x: torch.LongTensor):
         B, L = x.shape
@@ -78,12 +98,19 @@ class GatedHydraBOA(HydraBOA):
         H_det = H.detach()
         b01_det = byte_embs[:, :, :2, :].detach().reshape(B, T, 2 * D)
         inp_01 = torch.cat([H_det, b01_det], dim=-1)
+        if self.shared_low16_gate:
+            trunk_h = self.low16_gate_trunk(inp_01)
+            low16_logits = self.low16_head_out(trunk_h)
+            gate_pred = self.ent_gate_out(trunk_h).squeeze(-1)
+        else:
+            low16_logits = self.low16_head(inp_01)
+            gate_pred = self.ent_gate(inp_01).squeeze(-1)
         return (
             logits,
             H,
             self.zero_head(H_det),
-            self.low16_head(inp_01),
-            self.ent_gate(inp_01).squeeze(-1),
+            low16_logits,
+            gate_pred,
         )
 
 
@@ -92,6 +119,8 @@ def train_gated_hydra(
     val_msb_u8: np.ndarray,
     *,
     d_model: int = 64,
+    num_layers: int = 1,
+    shared_low16_gate: bool = True,
     block_bytes: int = 3840,
     epochs: int = 10,
     batch_size: int = 16,
@@ -101,7 +130,10 @@ def train_gated_hydra(
 ) -> GatedHydraBOA:
     torch.manual_seed(seed)
     np.random.seed(seed)
-    model = GatedHydraBOA(d_model=d_model, num_layers=1, vocab_size=256, K=4).to(device)
+    model = GatedHydraBOA(
+        d_model=d_model, num_layers=num_layers, vocab_size=256, K=4,
+        shared_low16_gate=shared_low16_gate,
+    ).to(device)
 
     n_blk = len(train_msb_u8) // block_bytes
     blocks = train_msb_u8[: n_blk * block_bytes].reshape(n_blk, block_bytes)
@@ -244,6 +276,8 @@ def select_routing_config(
             if not byp_on:
                 im.has_ent_gate = False
                 im.gate_fc1 = im.gate_fc2 = None
+            if not l16_on and not byp_on:
+                im.low16_gate_fc1 = None
             export_int_model(im, tmp_ihm)
 
             p = subprocess.run(
@@ -264,11 +298,20 @@ def select_routing_config(
                 + he[2] * (3 * D * D + 256 * D + 4096)
                 + he[3] * (4 * D * D + 256 * D + 4096)
             )
-            aux_work = (
-                z_evals * (1 * D * D + 2 * D + 32)
-                + l16_evals * (3 * D * D + 2 * D + 32)
-                + gate_evals * (3 * D * D + 1 * D)
-            )
+            shared_trunk = bool(getattr(model_cpu, "shared_low16_gate", False))
+            if shared_trunk and l16_on and byp_on:
+                # Shared 3D->D ReLU trunk runs once for low16; gate only adds 1*D MACs on low16 misses!
+                aux_work = (
+                    z_evals * (1 * D * D + 2 * D + 32)
+                    + l16_evals * (3 * D * D + 2 * D + 32)
+                    + gate_evals * (1 * D)
+                )
+            else:
+                aux_work = (
+                    z_evals * (1 * D * D + 2 * D + 32)
+                    + l16_evals * (3 * D * D + 2 * D + 32)
+                    + gate_evals * (3 * D * D + 1 * D)
+                )
             comp_bytes = int(m["comp_bytes"])
             results.append({
                 "enable_zero": z_on,
@@ -306,6 +349,8 @@ def main():
     ap.add_argument("--mode", choices=["W8A16_mixed", "W8A8_bulk"], default="W8A8_bulk")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--d-model", type=int, default=64)
+    ap.add_argument("--num-layers", type=int, default=1)
+    ap.add_argument("--no-shared-low16-gate", action="store_true", help="Use legacy separate low16 & ent_gate MLPs")
     ap.add_argument("--block-bytes", type=int, default=3840)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--train-frac", type=float, default=0.8)
@@ -329,7 +374,9 @@ def main():
 
     model = train_gated_hydra(
         tr_msb, va_msb,
-        d_model=args.d_model, block_bytes=args.block_bytes,
+        d_model=args.d_model, num_layers=args.num_layers,
+        shared_low16_gate=(not args.no_shared_low16_gate),
+        block_bytes=args.block_bytes,
         epochs=args.epochs, batch_size=args.batch_size,
         seed=args.seed, device=args.device,
     )
@@ -364,6 +411,8 @@ def main():
     if not byp_on:
         im.has_ent_gate = False
         im.gate_fc1 = im.gate_fc2 = None
+    if not l16_on and not byp_on:
+        im.low16_gate_fc1 = None
     export_int_model(im, Path(args.out_ihm))
     print(f"Exported {args.mode} integer model -> {args.out_ihm}")
 
