@@ -646,8 +646,12 @@ int main(int argc, char** argv) {
             bool use_prefill = (mode == "encode-prefill");
             uint64_t orig_len = in_sz;
             uint32_t tail_len = static_cast<uint32_t>(orig_len % m.K);
-            size_t body_len = orig_len - tail_len;
-            uint32_t n_blocks = static_cast<uint32_t>((body_len + block_bytes - 1) / block_bytes);
+            uint64_t body_len = orig_len - tail_len;
+            uint64_t n_blocks_u64 = (body_len == 0ULL) ? 0ULL : ((body_len + block_bytes - 1ULL) / block_bytes);
+            if (n_blocks_u64 > static_cast<uint64_t>(UINT32_MAX)) {
+                throw std::runtime_error("Input exceeds IHB2 32-bit block count limit");
+            }
+            uint32_t n_blocks = static_cast<uint32_t>(n_blocks_u64);
 
             std::vector<EncodedBlock> blocks(n_blocks);
             auto t0 = std::chrono::steady_clock::now();

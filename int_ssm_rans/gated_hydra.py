@@ -226,7 +226,7 @@ def select_routing_config(
     *,
     mode: str = "W8A8_bulk",
     block_bytes: int = 3840,
-    thresholds: tuple[float, ...] = (10.0, 12.0, 14.0, 15.5, 16.0),
+    thresholds: tuple[float, ...] = (8.0, 10.0, 12.0, 14.0, 15.5, 16.0),
     bpb_budget: float = 0.0,
     threads: int = 4,
 ) -> dict:
@@ -248,9 +248,10 @@ def select_routing_config(
     candidates = [
         (False, False, False, 16.0),
         (True, False, False, 16.0),
+        (False, True, False, 16.0),
         (True, True, False, 16.0),
     ]
-    for z_on, l16_on in [(False, False), (True, False), (True, True)]:
+    for z_on, l16_on in [(False, False), (True, False), (False, True), (True, True)]:
         for thr in thresholds:
             candidates.append((z_on, l16_on, True, thr))
 

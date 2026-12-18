@@ -116,6 +116,7 @@ def main():
 
         ihm_p = tmp / "fix.ihm"
         export_int_model(im, ihm_p)
+        assert ihm_p.read_bytes()[:4] == b"IHM1"
 
         for label, payload in [
             ("empty_0B", b""), ("tail_1B", b"\x42"), ("tail_2B", b"\x00\xff"),
@@ -232,18 +233,43 @@ def main():
                 assert gdec.read_bytes() == fix_bytes + b"\x11\x22\x33"
                 py_gtr, _ = python_build_event_trace(gim, fix_bytes + b"\x11\x22\x33", block_bytes=64)
                 assert py_gtr == gtr.read_bytes()
-                # Also test partial flag disable with shared trunk (low16 OFF, ent_gate ON)
-                gim_byp = copy.deepcopy(gim)
-                gim_byp.has_low16_head = False
-                gim_byp.low16_fc2 = None
-                gihm_b = tmp / f"ihm2_L{n_lay}_{wmode}_byp.ihm"
-                export_int_model(gim_byp, gihm_b)
-                run_cli(cli_ubsan, ["encode-prefill", str(gihm_b), str(tmp / "rich_384B.in"), str(gpre), "--block-bytes", "64", "--dump-trace", str(gtr)])
-                run_cli(cli_ubsan, ["decode", str(gihm_b), str(gpre), str(gdec)])
-                assert gdec.read_bytes() == fix_bytes
-                py_btr, _ = python_build_event_trace(gim_byp, fix_bytes, block_bytes=64)
-                assert py_btr == gtr.read_bytes()
-        print("[PASS] IHM2 multi-layer (L=1,2) + shared-trunk low16+gate UBSan & Python==C++ parity (W8A16/W8A8)")
+                # Also test all remaining shared-trunk flag combinations: (False, True), (True, False), (False, False)
+                for l16_flag, gate_flag in [(False, True), (True, False), (False, False)]:
+                    gim_sub = copy.deepcopy(gim)
+                    gim_sub.has_low16_head = l16_flag
+                    gim_sub.has_ent_gate = gate_flag
+                    if not l16_flag:
+                        gim_sub.low16_fc2 = None
+                    if not gate_flag:
+                        gim_sub.gate_fc2 = None
+                    if not l16_flag and not gate_flag:
+                        gim_sub.low16_gate_fc1 = None
+                    gihm_s = tmp / f"ihm2_L{n_lay}_{wmode}_{int(l16_flag)}{int(gate_flag)}.ihm"
+                    export_int_model(gim_sub, gihm_s)
+                    run_cli(cli_ubsan, ["encode-prefill", str(gihm_s), str(tmp / "rich_384B.in"), str(gpre), "--block-bytes", "64", "--dump-trace", str(gtr)])
+                    run_cli(cli_ubsan, ["decode", str(gihm_s), str(gpre), str(gdec)])
+                    assert gdec.read_bytes() == fix_bytes
+                    py_str, _ = python_build_event_trace(gim_sub, fix_bytes, block_bytes=64)
+                    assert py_str == gtr.read_bytes()
+
+            # Multi-layer batch invariance (B=1 == B=8 shuffled == B=32) & suffix-mutation causality at L=2
+            if n_lay == 2:
+                blks_m = np.frombuffer(fix_bytes * 8, dtype=np.uint8).reshape(32, 24, 4)
+                Hm32 = gim.forward_backbone_prefill(blks_m)
+                Hm1 = gim.forward_backbone_prefill(blks_m[0:1])[0]
+                assert np.array_equal(Hm32[0], Hm1)
+                perm_m = [7, 2, 0, 5, 3, 1, 6, 4]
+                st_m = gim.init_state(8)
+                Hms = np.empty((8, 24, gim.d_model), dtype=np.int16)
+                for t in range(24):
+                    Hms[:, t, :], st_m = gim.step_backbone(None if t == 0 else blks_m[perm_m, t - 1, :], st_m, batch_size=8)
+                for i, oi in enumerate(perm_m):
+                    assert np.array_equal(Hms[i], Hm32[oi])
+                mut_m = blks_m[0:1].copy()
+                mut_m[0, 6:, :] ^= 0xFF
+                Hmm = gim.forward_backbone_prefill(mut_m)[0]
+                assert np.array_equal(Hm1[:7], Hmm[:7]) and not np.array_equal(Hm1[7], Hmm[7])
+        print("[PASS] IHM2 multi-layer (L=1,2) + shared-trunk all flag combos, batch invariance & causality (W8A16/W8A8)")
 
         # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():

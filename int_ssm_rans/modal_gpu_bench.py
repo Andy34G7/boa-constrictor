@@ -7,7 +7,7 @@ What this runs on a cloud GPU (default T4; override with BOA_MODAL_GPU="A10G" / 
      - CPU golden reference (g++ -O3 int_hydra_codec.cpp -> int_hydra_cli)
      - CUDA GPU port       (nvcc -O3 int_hydra_gpu.cu    -> int_hydra_gpu)
   2. Trains one GatedHydraBOA on clean 80/10/10 record-aligned split of CMS_DATA_float32.bin
-     and exports BOTH `W8A16_mixed` and `W8A8_bulk` IHM1 (.ihm) models from the same checkpoint.
+     and exports BOTH `W8A16_mixed` and `W8A8_bulk` IHM2 (.ihm) models for IHB2 (.ihb) CRC32 frames.
   3. Cross-hardware bit-exactness checks (explicit RuntimeErrors, never stripped by -O):
      - On BOTH `W8A16_mixed` and `W8A8_bulk` (held-out 10% ~5 MB):
        * CPU-encoded .ihb == GPU-encoded .ihb BIT-FOR-BIT

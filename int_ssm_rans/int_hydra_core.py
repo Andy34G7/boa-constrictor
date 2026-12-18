@@ -45,7 +45,7 @@ SM_EXP_LEN = 4096      # d_q8  in [0, 4095]  -> [0.0, 16.0)
 
 IHM_MAGIC = b"IHM1"
 IHM2_MAGIC = b"IHM2"
-IHB_MAGIC = b"IHB1"
+IHB2_MAGIC = b"IHB2"
 
 
 # ── Exact integer primitives (bit-identical to C++ int64/uint64) ──
@@ -700,7 +700,8 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
 
     shifts = {}
     for name, mval in max_abs.items():
-        q10_max = max(mval * (1 << Q_ACT), 1.0)
+        # Activations entering QLinear at runtime are int16 Q10 in [-32768, 32767], so cap shift <= 9
+        q10_max = min(max(mval * (1 << Q_ACT), 1.0), 32768.0)
         rs = max(0, int(math.ceil(math.log2(q10_max / 127.0))))
         shifts[name] = rs
     return shifts

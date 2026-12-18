@@ -44,21 +44,23 @@ Self-contained prototype extending BOA Constrictor / HydraBOA with two orthogona
 
 ## Verified Tesla T4 Scaling & Baselines (4.92 MB Disjoint Held-Out Real CMS)
 
-All `int_ssm_rans` models below were trained on the same `1.23 MB` (320-block, 2.5%) CMS train split (`15` epochs, `seed=42`), calibrated & auto-routed on `246 KB` val, and evaluated on a disjoint `4.92 MB` (`1,280` blocks) test split. Every CUDA config passed NVIDIA Compute Sanitizer (`memcheck`, `racecheck`, `synccheck`) and bit-exact CPU↔GPU `IHB2` parity.
+All `int_ssm_rans` models below were trained on the same `1.23 MB` (320-block, 2.46%) CMS train split (`15` epochs, `seed=42`), calibrated & auto-routed (`--bpb-budget 0.02`) on `246 KB` val, and evaluated on a disjoint `4.92 MB` (`1,280` blocks) test split. Every CUDA config passed NVIDIA Compute Sanitizer (`memcheck`, `racecheck`, `synccheck`) and bit-exact CPU↔GPU `IHB2` parity.
 
-| Method | Weights | Held-Out Ratio (`bpb`) | T4 Encode / Decode | Cross-HW Bit-Exact |
+| Method | Weights | Held-Out Ratio (`bpb`) | T4 GPU Time (Cold-CLI Wall) | Cross-HW Bit-Exact |
 | :--- | ---: | :---: | :---: | :---: |
 | `zstd -19` (CPU) | — | `2.861×` (`2.796`) | `4.0 / 463 MB/s` | Yes |
 | `ByteShuf + lzma -9` (CPU) | — | `2.914×` (`2.745`) | `3.2 / 68 MB/s` | Yes |
 | `lzma -9` (CPU) | — | `3.201×` (`2.499`) | `3.0 / 101 MB/s` | Yes |
-| **`int_ssm_rans` `D=64, L=1` (`W8A8_auto`, shared)** | `264 KB` | **`3.508×` (`2.281`)** | **`11.64 / 6.25 MB/s`** | **Yes (`IHB2`)** |
-| **`int_ssm_rans` `D=64, L=2` (`W8A8_auto`, shared)** | `344 KB` | **`3.573×` (`2.239`)** | **`6.80 / 3.50 MB/s`** | **Yes (`IHB2`)** |
-| **`int_ssm_rans` `D=64, L=3` (`W8A8_auto`, shared)** | `423 KB` | **`3.602×` (`2.221`)** | **`4.85 / 2.50 MB/s`** | **Yes (`IHB2`)** |
-| `int_ssm_rans` `D=128, L=1` (`W8A8_auto`) | `834 KB` | `3.600×` (`2.222`) | `3.91 / 2.34 MB/s` | Yes (`IHB2`) |
-| **`int_ssm_rans` `D=128, L=2` (`W8A8_auto`, shared)** | `1.06 MB` | **`3.684×` (`2.171`)** | **`2.37 / 1.37 MB/s`** | **Yes (`IHB2`)** |
-| `int_ssm_rans` `D=256, L=1` (`W8A8_auto`) | `2.81 MB` | `3.693×` (`2.166`) | `1.35 / 0.78 MB/s` | Yes (`IHB2`) |
+| **`int_ssm_rans` `D=64, L=1` (`W8A8_auto`, shared)** | `264 KB` | **`3.508×` (`2.281`)** | **`11.64 / 6.25` (`8.05 / 5.16`) MB/s** | **Yes (`IHB2`)** |
+| **`int_ssm_rans` `D=64, L=2` (`W8A8_auto`, shared)** | `344 KB` | **`3.573×` (`2.239`)** | **`6.80 / 3.50` (`5.38 / 3.13`) MB/s** | **Yes (`IHB2`)** |
+| **`int_ssm_rans` `D=64, L=3` (`W8A8_auto`, shared)** | `423 KB` | **`3.602×` (`2.221`)** | **`4.85 / 2.50` (`4.07 / 2.30`) MB/s** | **Yes (`IHB2`)** |
+| `int_ssm_rans` `D=128, L=1` (`W8A8_auto`, sep) | `834 KB` | `3.600×` (`2.222`) | `3.91 / 2.34` (`3.36 / 2.17`) MB/s | Yes (`IHB2`) |
+| **`int_ssm_rans` `D=128, L=2` (`W8A8_auto`, shared)** | `1.06 MB` | **`3.684×` (`2.171`)** | **`2.37 / 1.37` (`2.16 / 1.31`) MB/s** | **Yes (`IHB2`)** |
+| `int_ssm_rans` `D=256, L=1` (`W8A8_auto`, sep) | `2.81 MB` | `3.693×` (`2.166`) | `1.35 / 0.78` (`1.28 / 0.76`) MB/s | Yes (`IHB2`) |
 
-*Reference T4 numbers from `experiments/cms_experiment/model_metrics_template.csv` (trained on 80–100% of CMS = 40–50 MB, FP16/FP32 non-deterministic):* Original `BOA` (`D=256, K=1`): `0.85 / 0.88 MB/s`, `4.131×`; Original `HydraBOA` (`D=64, K=4`, `data_frac=1.0`): `4.83 / 5.46 MB/s`, `4.150×`. Converting the shipped `HydraBOA` checkpoint directly to `W8A8_bulk` `IHB2` without retraining yields `4.052×` (`246 KB` weights, bit-exact CPU↔GPU).
+*Throughput & prior-work context:*
+- On the matching **49.92 MB** `CMS_DATA_float32.bin` file, `int_ssm_rans` (`D=64, L=1`) runs at **`10.14 / 6.71 MB/s` GPU** and **`9.56 / 6.48 MB/s` full cold-CLI wall time** on a 2018 Tesla T4 — beating warm-context FP32 `HydraBOA` (`4.83 / 5.46 MB/s`, `4.150×` in-sample `data_frac=1.0`, non-deterministic), FP16 `BOA` (`0.85 / 0.88 MB/s`, `4.131×`, 80% train = 40 MB), and extending the repo's existing `K=1` software-FP32 [`portability_solved_cpp/`](../portability_solved_cpp/README.md) (`~7 / ~5 MB/s` on RTX 5090) to `K=4` `HydraBOA` with zero floating-point ops.
+- *Quantization accounting:* `W8A16 → W8A8_bulk` (INT8 activations) adds `≤ +0.0007 bpb` across `D=64..256` and `L=1..3`; total post-training conversion from FP32 + 24-bit range coding to zero-float `W8A8_bulk` + 16-bit rANS adds `~+0.016–0.035 bpb` (`+0.055 bpb` on the un-retrained shipped `HydraBOA` checkpoint → `4.052×` in-sample PTQ fidelity check, `246 KB` weights), more than offset (`-0.089` to `-0.143 bpb`) by MSB-first ordering + causal routing.
 
 ## Running Locally (CPU)
 
