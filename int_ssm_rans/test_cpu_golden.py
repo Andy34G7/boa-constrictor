@@ -271,6 +271,33 @@ def main():
                 assert np.array_equal(Hm1[:7], Hmm[:7]) and not np.array_equal(Hm1[7], Hmm[7])
         print("[PASS] IHM2 multi-layer (L=1,2) + shared-trunk all flag combos, batch invariance & causality (W8A16/W8A8)")
 
+        # IHM3 Flexible FFN (ffn_mult=0 pure Mamba & ffn_mult=2 slim FFN, L=1 & L=2) UBSan + SIMD==Scalar==Python parity!
+        for fm in (0, 2):
+            for n_lay in (1, 2):
+                torch.manual_seed(300 + fm * 10 + n_lay)
+                fm_m = GatedHydraBOA(d_model=64, num_layers=n_lay, vocab_size=256, K=4, shared_low16_gate=True, ffn_mult=fm)
+                fm_m.eval()
+                x_fcal = torch.from_numpy(np.frombuffer(fix_bytes[:256], dtype=np.uint8).reshape(4, 64).astype(np.int64))
+                f_shifts = calibrate_act_rshifts(fm_m, x_fcal)
+                for wmode in ("W8A16_mixed", "W8A8_bulk"):
+                    fim = quantize_hydra_from_torch(
+                        fm_m, mode=wmode, msb_first=True, ent_gate_thresh_bits=0.0,
+                        calib_act_rshift=(f_shifts if wmode == "W8A8_bulk" else None),
+                    )
+                    fihm = tmp / f"ihm3_fm{fm}_L{n_lay}_{wmode}.ihm"
+                    export_int_model(fim, fihm)
+                    assert fihm.read_bytes()[:4] == b"IHM3"
+                    fpre, frel, fstr, fdec, ftr = [tmp / f"ihm3_fm{fm}_L{n_lay}_{wmode}.{ext}" for ext in ["pre", "rel", "str", "out", "tr"]]
+                    run_cli(cli_ubsan, ["encode-prefill", str(fihm), str(tmp / "rich_387B_tail3.in"), str(fpre), "--block-bytes", "64", "--dump-trace", str(ftr)])
+                    run_cli(cli_rel, ["encode-prefill", str(fihm), str(tmp / "rich_387B_tail3.in"), str(frel), "--block-bytes", "64"])
+                    run_cli(cli_ubsan, ["encode-stream", str(fihm), str(tmp / "rich_387B_tail3.in"), str(fstr), "--block-bytes", "64"])
+                    assert fpre.read_bytes() == fstr.read_bytes() == frel.read_bytes()
+                    run_cli(cli_rel, ["decode", str(fihm), str(fpre), str(fdec)])
+                    assert fdec.read_bytes() == fix_bytes + b"\x11\x22\x33"
+                    py_ftr, _ = python_build_event_trace(fim, fix_bytes + b"\x11\x22\x33", block_bytes=64)
+                    assert py_ftr == ftr.read_bytes()
+        print("[PASS] IHM3 flexible FFN (ffn_mult=0,2; L=1,2; W8A16/W8A8): UBSan scalar == SIMD -O3 == stream == Python")
+
         # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():
             raw = np.fromfile(DATA_PATH, dtype=np.uint8)

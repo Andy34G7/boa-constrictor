@@ -23,12 +23,64 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hydra_model import HydraBOA
+from hydra_model import (
+    HydraBOA,
+    IS_CUDA as _HYDRA_IS_CUDA,
+    _tag_mamba_layers,
+)
+try:
+    from hydra_model import _CudaMamba
+except ImportError:
+    _CudaMamba = None
+try:
+    from hydra_model import _CpuMamba, _CpuMambaConfig
+except ImportError:
+    _CpuMamba = None
+    _CpuMambaConfig = None
 from int_hydra_core import (
     calibrate_act_rshifts,
     export_int_model,
     quantize_hydra_from_torch,
 )
+
+
+class _FlexMambaBlock(nn.Module):
+    """Mamba-v1 block with configurable FFN expansion (ffn_mult in {0, 1, 2, 4}).
+    When ffn_mult == 0, omits LN2+FFN completely (canonical pure Mamba-1 residual: x + mamba(ln1(x)))."""
+
+    def __init__(self, d_model: int, ffn_mult: int = 4):
+        super().__init__()
+        if ffn_mult not in (0, 1, 2, 4):
+            raise ValueError(f"ffn_mult must be in (0, 1, 2, 4), got {ffn_mult}")
+        self.ffn_mult = int(ffn_mult)
+        self.ln1 = nn.LayerNorm(d_model)
+        if _HYDRA_IS_CUDA and _CudaMamba is not None:
+            self.mamba = _CudaMamba(d_model=d_model)
+        elif _CpuMamba is not None and _CpuMambaConfig is not None:
+            cfg = _CpuMambaConfig(d_model=d_model, n_layers=0, use_cuda=False)
+            self.mamba = _CpuMamba(cfg)
+        else:
+            raise ImportError("Neither mamba_ssm nor mambapy is available")
+        if self.ffn_mult > 0:
+            self.ln2 = nn.LayerNorm(d_model)
+            self.ff = nn.Sequential(
+                nn.Linear(d_model, self.ffn_mult * d_model),
+                nn.GELU(),
+                nn.Linear(self.ffn_mult * d_model, d_model),
+            )
+        else:
+            self.ln2 = None
+            self.ff = None
+
+    def forward(self, x, inference_params=None):
+        y = self.ln1(x)
+        if _HYDRA_IS_CUDA:
+            y = self.mamba(y, inference_params=inference_params)
+        else:
+            y = self.mamba(y)
+        if self.ff is not None:
+            y = self.ff(self.ln2(y))
+        return x + y
 
 
 def to_msb_bytes(raw_u8: np.ndarray) -> np.ndarray:
@@ -49,8 +101,15 @@ class GatedHydraBOA(HydraBOA):
         vocab_size: int = 256,
         K: int = 4,
         shared_low16_gate: bool = True,
+        ffn_mult: int = 4,
     ):
         super().__init__(d_model=d_model, num_layers=num_layers, vocab_size=vocab_size, K=K)
+        if ffn_mult not in (0, 1, 2, 4):
+            raise ValueError(f"ffn_mult must be in (0, 1, 2, 4), got {ffn_mult}")
+        self.ffn_mult = int(ffn_mult)
+        if self.ffn_mult != 4:
+            self.blocks = nn.ModuleList([_FlexMambaBlock(d_model, ffn_mult=self.ffn_mult) for _ in range(num_layers)])
+            _tag_mamba_layers(self)
         self.shared_low16_gate = bool(shared_low16_gate)
         # 1) Triggered when decoded w[0] == 0 (L3 == 0): predicts P(w[1]==w[2]==w[3]==0 | H_t)
         self.zero_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(), nn.Linear(d_model, 2))
@@ -121,6 +180,7 @@ def train_gated_hydra(
     d_model: int = 64,
     num_layers: int = 1,
     shared_low16_gate: bool = True,
+    ffn_mult: int = 4,
     block_bytes: int = 3840,
     epochs: int = 10,
     batch_size: int = 16,
@@ -132,7 +192,7 @@ def train_gated_hydra(
     np.random.seed(seed)
     model = GatedHydraBOA(
         d_model=d_model, num_layers=num_layers, vocab_size=256, K=4,
-        shared_low16_gate=shared_low16_gate,
+        shared_low16_gate=shared_low16_gate, ffn_mult=ffn_mult,
     ).to(device)
 
     n_blk = len(train_msb_u8) // block_bytes
@@ -351,6 +411,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--d-model", type=int, default=64)
     ap.add_argument("--num-layers", type=int, default=1)
+    ap.add_argument("--ffn-mult", type=int, choices=[0, 1, 2, 4], default=4, help="FFN hidden multiplier (0=pure Mamba, 1/2/4=GELU FFN)")
     ap.add_argument("--no-shared-low16-gate", action="store_true", help="Use legacy separate low16 & ent_gate MLPs")
     ap.add_argument("--block-bytes", type=int, default=3840)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -377,6 +438,7 @@ def main():
         tr_msb, va_msb,
         d_model=args.d_model, num_layers=args.num_layers,
         shared_low16_gate=(not args.no_shared_low16_gate),
+        ffn_mult=args.ffn_mult,
         block_bytes=args.block_bytes,
         epochs=args.epochs, batch_size=args.batch_size,
         seed=args.seed, device=args.device,

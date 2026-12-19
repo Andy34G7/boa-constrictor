@@ -45,6 +45,7 @@ SM_EXP_LEN = 4096      # d_q8  in [0, 4095]  -> [0.0, 16.0)
 
 IHM_MAGIC = b"IHM1"
 IHM2_MAGIC = b"IHM2"
+IHM3_MAGIC = b"IHM3"
 IHB2_MAGIC = b"IHB2"
 
 
@@ -237,7 +238,7 @@ def quantize_linear_from_torch(
 
 @dataclass
 class MambaBlockInt:
-    """Single frozen integer Mamba-v1 + FFN block (used by IHM1 and multi-layer IHM2)."""
+    """Single frozen integer Mamba-v1 (+ optional FFN) block (IHM1/IHM2/IHM3)."""
     ln1_g: np.ndarray            # [D] int16 Q10
     ln1_b: np.ndarray            # [D] int16 Q10
     in_proj: QLinear             # [2*ED, D]
@@ -249,10 +250,10 @@ class MambaBlockInt:
     A_neg_q10: np.ndarray        # [ED, N] int32
     D_q10: np.ndarray            # [ED] int16
     out_proj: QLinear            # [D, ED]
-    ln2_g: np.ndarray            # [D] int16 Q10
-    ln2_b: np.ndarray            # [D] int16 Q10
-    ff1: QLinear                 # [4*D, D]
-    ff2: QLinear                 # [D, 4*D]
+    ln2_g: Optional[np.ndarray] = None  # [D] int16 Q10 (None when ffn_mult == 0)
+    ln2_b: Optional[np.ndarray] = None  # [D] int16 Q10
+    ff1: Optional[QLinear] = None       # [ffn_mult*D, D]
+    ff2: Optional[QLinear] = None       # [D, ffn_mult*D]
 
 
 @dataclass
@@ -285,6 +286,7 @@ class IntHydraModel:
     head_fc2: list[QLinear]
 
     # Optional gating heads
+    ffn_mult: int = 4
     shared_low16_gate: bool = False
     zero_fc1: Optional[QLinear] = None
     zero_fc2: Optional[QLinear] = None        # [2, D] logits Q8 (idx 0 = not-zero, idx 1 = zero)
@@ -385,10 +387,13 @@ class IntHydraModel:
             gated = np.clip(q_shift_round(y_ssm.astype(np.int64) * zs.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
             m_out = blk.out_proj(gated)
 
-            ln2_out = int_layernorm(m_out, blk.ln2_g, blk.ln2_b)
-            ff_h = lut_gelu(blk.ff1(ln2_out), self.luts["gelu_lut"])
-            ff_out = blk.ff2(ff_h)
-            x = np.clip(x.astype(np.int64) + ff_out.astype(np.int64), -32768, 32767).astype(np.int16)
+            if blk.ff1 is not None:
+                ln2_out = int_layernorm(m_out, blk.ln2_g, blk.ln2_b)
+                ff_h = lut_gelu(blk.ff1(ln2_out), self.luts["gelu_lut"])
+                res_add = blk.ff2(ff_h)
+            else:
+                res_add = m_out
+            x = np.clip(x.astype(np.int64) + res_add.astype(np.int64), -32768, 32767).astype(np.int16)
             new_state.append((conv_buf, h_q16))
 
         H_t = int_layernorm(x, self.bnorm_g, self.bnorm_b)
@@ -455,10 +460,13 @@ class IntHydraModel:
             zs_seq = lut_silu(z_b_seq, self.luts["silu_lut"])
             gated_seq = np.clip(q_shift_round(y_seq.astype(np.int64) * zs_seq.astype(np.int64), Q_ACT), -32768, 32767).astype(np.int16)
             m_out_seq = blk.out_proj(gated_seq)
-            ln2_seq = int_layernorm(m_out_seq, blk.ln2_g, blk.ln2_b)
-            ff_h_seq = lut_gelu(blk.ff1(ln2_seq), self.luts["gelu_lut"])
-            ff_out_seq = blk.ff2(ff_h_seq)
-            x_seq = np.clip(x_seq.astype(np.int64) + ff_out_seq.astype(np.int64), -32768, 32767).astype(np.int16)
+            if blk.ff1 is not None:
+                ln2_seq = int_layernorm(m_out_seq, blk.ln2_g, blk.ln2_b)
+                ff_h_seq = lut_gelu(blk.ff1(ln2_seq), self.luts["gelu_lut"])
+                res_add_seq = blk.ff2(ff_h_seq)
+            else:
+                res_add_seq = m_out_seq
+            x_seq = np.clip(x_seq.astype(np.int64) + res_add_seq.astype(np.int64), -32768, 32767).astype(np.int16)
 
         H_seq = int_layernorm(x_seq, self.bnorm_g, self.bnorm_b)
         return H_seq  # [B, T, D] int16 Q10
@@ -550,6 +558,7 @@ def quantize_hydra_from_torch(
         return quantize_linear_from_torch(mod, in_q=Q_ACT, out_q=out_q, act_is_i8=i8, act_rshift=rs)
 
     blocks_int: list[MambaBlockInt] = []
+    detected_ffn_mult: Optional[int] = None
     for l_idx, blk in enumerate(model.blocks):
         mamba = blk.mamba
         assert int(mamba.config.d_inner) == d_inner
@@ -558,6 +567,20 @@ def quantize_hydra_from_torch(
         assert int(mamba.config.d_conv) == d_conv
         pfx = f"blk{l_idx}."
         fb = (lambda n: n) if l_idx == 0 else (lambda n: None)
+
+        blk_ff = getattr(blk, "ff", None)
+        if blk_ff is None:
+            blk_ffn_mult = 0
+        else:
+            ff_hidden = int(blk_ff[0].out_features)
+            assert ff_hidden % d_model == 0, f"FFN hidden {ff_hidden} not a multiple of d_model {d_model}"
+            blk_ffn_mult = ff_hidden // d_model
+        assert blk_ffn_mult in (0, 1, 2, 4), f"Unsupported ffn_mult={blk_ffn_mult}"
+        assert blk_ffn_mult * d_model <= 1024, f"ffn_mult*d_model exceeds 1024"
+        if detected_ffn_mult is None:
+            detected_ffn_mult = blk_ffn_mult
+        else:
+            assert blk_ffn_mult == detected_ffn_mult, "All backbone layers must share the same ffn_mult"
 
         cw = mamba.conv1d.weight.detach().cpu().float().numpy().reshape(d_inner, d_conv)
         cb = mamba.conv1d.bias.detach().cpu().float().numpy() if mamba.conv1d.bias is not None else np.zeros(d_inner, dtype=np.float32)
@@ -579,9 +602,10 @@ def quantize_hydra_from_torch(
             dt_proj=qlin(mamba.dt_proj, f"{pfx}dt_proj", fallback_name=fb("dt_proj")),
             A_neg_q10=A_neg_q10, D_q10=D_q10,
             out_proj=qlin(mamba.out_proj, f"{pfx}out_proj", fallback_name=fb("out_proj")),
-            ln2_g=to_q10_i16(blk.ln2.weight), ln2_b=to_q10_i16(blk.ln2.bias),
-            ff1=qlin(blk.ff[0], f"{pfx}ff1", fallback_name=fb("ff1")),
-            ff2=qlin(blk.ff[2], f"{pfx}ff2", fallback_name=fb("ff2")),
+            ln2_g=to_q10_i16(blk.ln2.weight) if blk_ff is not None else None,
+            ln2_b=to_q10_i16(blk.ln2.bias) if blk_ff is not None else None,
+            ff1=qlin(blk_ff[0], f"{pfx}ff1", fallback_name=fb("ff1")) if blk_ff is not None else None,
+            ff2=qlin(blk_ff[2], f"{pfx}ff2", fallback_name=fb("ff2")) if blk_ff is not None else None,
         ))
 
     head_fc1 = [qlin(model.heads[k][0], f"head{k}_fc1", out_q=Q_ACT) for k in range(K)]
@@ -614,6 +638,7 @@ def quantize_hydra_from_torch(
         d_model=d_model, d_inner=d_inner, d_state=d_state, dt_rank=dt_rank, d_conv=d_conv,
         K=K, vocab_size=V, msb_first=msb_first,
         has_zero_head=has_zero, has_low16_head=has_low16, has_ent_gate=has_gate,
+        ffn_mult=int(detected_ffn_mult if detected_ffn_mult is not None else 4),
         shared_low16_gate=shared_l16_gate,
         ent_gate_thresh_q8=int(round(ent_gate_thresh_bits * (1 << Q_LOGIT))),
         byte_embed_q10=byte_embed_q10, bos_embed_q10=bos_embed_q10,
@@ -664,8 +689,9 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
         reg(mamba.in_proj, f"{pfx}in_proj", alias=al("in_proj"))
         hooks.append(mamba.x_proj.register_forward_hook(make_x_proj_hook(pfx, l_idx == 0, dt_rank)))
         reg(mamba.out_proj, f"{pfx}out_proj", alias=al("out_proj"))
-        reg(blk.ff[0], f"{pfx}ff1", alias=al("ff1"))
-        reg(blk.ff[2], f"{pfx}ff2", alias=al("ff2"))
+        if getattr(blk, "ff", None) is not None:
+            reg(blk.ff[0], f"{pfx}ff1", alias=al("ff1"))
+            reg(blk.ff[2], f"{pfx}ff2", alias=al("ff2"))
 
     for k in range(model.K):
         reg(model.heads[k][0], f"head{k}_fc1")
@@ -787,18 +813,27 @@ def _write_qlinear(buf: bytearray, ql: QLinear):
 
 
 def export_int_model(im: IntHydraModel, path: Path) -> bytes:
-    """Serialize frozen IntHydraModel into binary .ihm (IHM1 for legacy 1-layer unshared,
-    IHM2 for multi-layer num_layers>=1 or shared low16+gate trunk)."""
+    """Serialize frozen IntHydraModel into binary .ihm:
+      - IHM1: legacy 1-layer, ffn_mult=4, unshared low16/gate
+      - IHM2: multi-layer (1..8) and/or shared low16+gate trunk, ffn_mult=4
+      - IHM3: flexible ffn_mult in {0, 1, 2, 4} (0 = pure Mamba residual, no LN2/FFN)."""
     buf = bytearray()
-    use_v2 = (len(im.blocks) > 1) or bool(im.shared_low16_gate)
+    ffn_mult = int(getattr(im, "ffn_mult", 4))
+    assert ffn_mult in (0, 1, 2, 4), f"Unsupported ffn_mult={ffn_mult}"
+    use_v3 = (ffn_mult != 4)
+    use_v2 = (not use_v3) and ((len(im.blocks) > 1) or bool(im.shared_low16_gate))
+    has_v2_flags = use_v3 or use_v2
     flags = (
         (1 if im.msb_first else 0)
         | (2 if im.has_zero_head else 0)
         | (4 if im.has_low16_head else 0)
         | (8 if im.has_ent_gate else 0)
-        | (16 if (use_v2 and im.shared_low16_gate) else 0)
+        | (16 if (has_v2_flags and im.shared_low16_gate) else 0)
     )
-    if use_v2:
+    if use_v3:
+        buf += IHM3_MAGIC
+        buf += struct.pack("<II", len(im.blocks), ffn_mult)
+    elif use_v2:
         buf += IHM2_MAGIC
         buf += struct.pack("<I", len(im.blocks))
     else:
@@ -827,10 +862,11 @@ def export_int_model(im: IntHydraModel, path: Path) -> bytes:
         buf += np.ascontiguousarray(blk.D_q10, dtype="<i2").tobytes()
         _write_qlinear(buf, blk.out_proj)
 
-        buf += np.ascontiguousarray(blk.ln2_g, dtype="<i2").tobytes()
-        buf += np.ascontiguousarray(blk.ln2_b, dtype="<i2").tobytes()
-        _write_qlinear(buf, blk.ff1)
-        _write_qlinear(buf, blk.ff2)
+        if ffn_mult > 0:
+            buf += np.ascontiguousarray(blk.ln2_g, dtype="<i2").tobytes()
+            buf += np.ascontiguousarray(blk.ln2_b, dtype="<i2").tobytes()
+            _write_qlinear(buf, blk.ff1)
+            _write_qlinear(buf, blk.ff2)
 
     buf += np.ascontiguousarray(im.bnorm_g, dtype="<i2").tobytes()
     buf += np.ascontiguousarray(im.bnorm_b, dtype="<i2").tobytes()
@@ -842,7 +878,7 @@ def export_int_model(im: IntHydraModel, path: Path) -> bytes:
     if im.has_zero_head:
         _write_qlinear(buf, im.zero_fc1)
         _write_qlinear(buf, im.zero_fc2)
-    if use_v2 and im.shared_low16_gate:
+    if has_v2_flags and im.shared_low16_gate:
         if im.has_low16_head or im.has_ent_gate:
             _write_qlinear(buf, im.low16_gate_fc1)
         if im.has_low16_head:

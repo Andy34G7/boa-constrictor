@@ -753,6 +753,7 @@ struct MambaBlockHost {
 struct IntHydraModelHost {
     uint32_t model_version = 1;
     uint32_t num_layers = 1;
+    uint32_t ffn_mult = 4;
     uint32_t d_model = 0, d_inner = 0, d_state = 0, dt_rank = 0, d_conv = 0, K = 0, vocab_size = 0, flags = 0;
     int32_t ent_gate_thresh_q8 = 0;
     bool msb_first = false;
@@ -875,18 +876,27 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     r.read_bytes(magic, 4);
 
     IntHydraModelHost m;
-    if (std::memcmp(magic, "IHM2", 4) == 0) {
+    if (std::memcmp(magic, "IHM3", 4) == 0) {
+        m.model_version = 3;
+        r.read_u32(m.num_layers);
+        r.read_u32(m.ffn_mult);
+    } else if (std::memcmp(magic, "IHM2", 4) == 0) {
         m.model_version = 2;
         r.read_u32(m.num_layers);
+        m.ffn_mult = 4;
     } else if (std::memcmp(magic, "IHM1", 4) == 0) {
         m.model_version = 1;
         m.num_layers = 1;
+        m.ffn_mult = 4;
     } else {
-        throw std::runtime_error("Bad IHM magic (expected IHM2 or IHM1)");
+        throw std::runtime_error("Bad IHM magic (expected IHM3, IHM2, or IHM1)");
     }
 
     if (m.num_layers == 0 || m.num_layers > 8) {
         throw std::runtime_error("num_layers must be in [1..8]");
+    }
+    if (m.ffn_mult != 0 && m.ffn_mult != 1 && m.ffn_mult != 2 && m.ffn_mult != 4) {
+        throw std::runtime_error("ffn_mult must be in {0, 1, 2, 4}");
     }
 
     m.model_hash = fnv1a_64(raw.data(), raw.size());
@@ -940,10 +950,12 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
         r.read_vec_i16(blk.D_q10, m.d_inner);
         r.read_qlinear(blk.out_proj, m.d_model, m.d_inner, "out_proj");
 
-        r.read_vec_i16(blk.ln2_g, m.d_model);
-        r.read_vec_i16(blk.ln2_b, m.d_model);
-        r.read_qlinear(blk.ff1, 4 * m.d_model, m.d_model, "ff1");
-        r.read_qlinear(blk.ff2, m.d_model, 4 * m.d_model, "ff2");
+        if (m.ffn_mult > 0) {
+            r.read_vec_i16(blk.ln2_g, m.d_model);
+            r.read_vec_i16(blk.ln2_b, m.d_model);
+            r.read_qlinear(blk.ff1, m.ffn_mult * m.d_model, m.d_model, "ff1");
+            r.read_qlinear(blk.ff2, m.d_model, m.ffn_mult * m.d_model, "ff2");
+        }
     }
     r.read_vec_i16(m.bnorm_g, m.d_model);
     r.read_vec_i16(m.bnorm_b, m.d_model);

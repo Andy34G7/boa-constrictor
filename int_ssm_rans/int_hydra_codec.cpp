@@ -96,11 +96,16 @@ static void step_backbone(const IntHydraModelHost& m, const uint8_t* prev_word, 
         }
 
         blk.out_proj.forward_row(gated, m_out);
-        int_layernorm_row(m_out, blk.ln2_g.data(), blk.ln2_b.data(), ln2_out, D);
-        blk.ff1.forward_row(ln2_out, ff_h);
-        for (uint32_t i = 0; i < 4 * D; ++i) ff_h[i] = lut_gelu(ff_h[i], m.gelu_lut.data());
-        blk.ff2.forward_row(ff_h, ff_out);
-        for (uint32_t i = 0; i < D; ++i) x[i] = clamp_i16(static_cast<int64_t>(x[i]) + static_cast<int64_t>(ff_out[i]));
+        if (m.ffn_mult > 0) {
+            const uint32_t ff_dim = m.ffn_mult * D;
+            int_layernorm_row(m_out, blk.ln2_g.data(), blk.ln2_b.data(), ln2_out, D);
+            blk.ff1.forward_row(ln2_out, ff_h);
+            for (uint32_t i = 0; i < ff_dim; ++i) ff_h[i] = lut_gelu(ff_h[i], m.gelu_lut.data());
+            blk.ff2.forward_row(ff_h, ff_out);
+            for (uint32_t i = 0; i < D; ++i) x[i] = clamp_i16(static_cast<int64_t>(x[i]) + static_cast<int64_t>(ff_out[i]));
+        } else {
+            for (uint32_t i = 0; i < D; ++i) x[i] = clamp_i16(static_cast<int64_t>(x[i]) + static_cast<int64_t>(m_out[i]));
+        }
     }
     int_layernorm_row(x, m.bnorm_g.data(), m.bnorm_b.data(), H_out, D);
 }
@@ -131,9 +136,9 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
     std::vector<int32_t> h_q16(static_cast<size_t>(ED) * N, 0);
     std::vector<int16_t> gated_seq(static_cast<size_t>(T) * ED);
     std::vector<int16_t> m_out_seq(static_cast<size_t>(T) * D);
-    std::vector<int16_t> ln2_seq(static_cast<size_t>(T) * D);
-    std::vector<int16_t> ff_h_seq(static_cast<size_t>(T) * 4 * D);
-    std::vector<int16_t> ff_out_seq(static_cast<size_t>(T) * D);
+    std::vector<int16_t> ln2_seq(m.ffn_mult > 0 ? static_cast<size_t>(T) * D : 0);
+    std::vector<int16_t> ff_h_seq(m.ffn_mult > 0 ? static_cast<size_t>(T) * m.ffn_mult * D : 0);
+    std::vector<int16_t> ff_out_seq(m.ffn_mult > 0 ? static_cast<size_t>(T) * D : 0);
 
     for (uint32_t l = 0; l < m.num_layers; ++l) {
         const MambaBlockHost& blk = m.blocks[l];
@@ -198,14 +203,20 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
         }
 
         blk.out_proj.forward_batch(gated_seq.data(), m_out_seq.data(), T);
-        for (int t = 0; t < T; ++t) {
-            int_layernorm_row(m_out_seq.data() + t * D, blk.ln2_g.data(), blk.ln2_b.data(), ln2_seq.data() + t * D, D);
-        }
-        blk.ff1.forward_batch(ln2_seq.data(), ff_h_seq.data(), T);
-        for (size_t i = 0; i < ff_h_seq.size(); ++i) ff_h_seq[i] = lut_gelu(ff_h_seq[i], m.gelu_lut.data());
-        blk.ff2.forward_batch(ff_h_seq.data(), ff_out_seq.data(), T);
-        for (size_t i = 0; i < x_seq.size(); ++i) {
-            x_seq[i] = clamp_i16(static_cast<int64_t>(x_seq[i]) + static_cast<int64_t>(ff_out_seq[i]));
+        if (m.ffn_mult > 0) {
+            for (int t = 0; t < T; ++t) {
+                int_layernorm_row(m_out_seq.data() + t * D, blk.ln2_g.data(), blk.ln2_b.data(), ln2_seq.data() + t * D, D);
+            }
+            blk.ff1.forward_batch(ln2_seq.data(), ff_h_seq.data(), T);
+            for (size_t i = 0; i < ff_h_seq.size(); ++i) ff_h_seq[i] = lut_gelu(ff_h_seq[i], m.gelu_lut.data());
+            blk.ff2.forward_batch(ff_h_seq.data(), ff_out_seq.data(), T);
+            for (size_t i = 0; i < x_seq.size(); ++i) {
+                x_seq[i] = clamp_i16(static_cast<int64_t>(x_seq[i]) + static_cast<int64_t>(ff_out_seq[i]));
+            }
+        } else {
+            for (size_t i = 0; i < x_seq.size(); ++i) {
+                x_seq[i] = clamp_i16(static_cast<int64_t>(x_seq[i]) + static_cast<int64_t>(m_out_seq[i]));
+            }
         }
     }
 
