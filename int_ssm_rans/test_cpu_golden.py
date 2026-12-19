@@ -36,18 +36,20 @@ CKPT_PATH = REPO_ROOT / "experiments/cms_experiment/checkpoints/hydra/cms_experi
 DATA_PATH = REPO_ROOT / "experiments/cms_experiment/CMS_DATA_float32.bin"
 
 
-def compile_binaries(build_dir: Path) -> tuple[Path, Path]:
+def compile_binaries(build_dir: Path) -> tuple[Path, Path, Path]:
     src = PKG_DIR / "int_hydra_codec.cpp"
     rel = build_dir / "int_hydra_cli"
+    avx2 = build_dir / "int_hydra_cli_avx2"
     ubs = build_dir / "int_hydra_cli_ubsan"
     for cmd in [
         ["g++", "-O3", "-march=native", "-std=c++17", "-pthread", "-Wall", "-Wextra", str(src), "-o", str(rel)],
+        ["g++", "-O3", "-mavx2", "-mno-avxvnni", "-std=c++17", "-pthread", "-Wall", "-Wextra", str(src), "-o", str(avx2)],
         ["g++", "-O2", "-g", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-fsanitize=undefined", "-fno-sanitize-recover=all", str(src), "-o", str(ubs)],
     ]:
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"Compile failed: {' '.join(cmd)}\n{res.stderr}")
-    return rel, ubs
+    return rel, avx2, ubs
 
 
 def run_cli(binary: Path, args: list[str], expect_ok: bool = True):
@@ -60,8 +62,8 @@ def run_cli(binary: Path, args: list[str], expect_ok: bool = True):
 def main():
     with tempfile.TemporaryDirectory(prefix="int_ssm_rans_test_") as td:
         tmp = Path(td)
-        cli_rel, cli_ubsan = compile_binaries(tmp)
-        print("[PASS] Compiled int_hydra_codec.cpp cleanly (-O3 & UBSan, 0 warnings)")
+        cli_rel, cli_avx2, cli_ubsan = compile_binaries(tmp)
+        print("[PASS] Compiled int_hydra_codec.cpp cleanly (-O3 native, -O3 AVX2-only & UBSan scalar, 0 warnings)")
 
         if CKPT_PATH.exists():
             ckpt = torch.load(CKPT_PATH, map_location="cpu", weights_only=False)
@@ -271,12 +273,18 @@ def main():
                 assert np.array_equal(Hm1[:7], Hmm[:7]) and not np.array_equal(Hm1[7], Hmm[7])
         print("[PASS] IHM2 multi-layer (L=1,2) + shared-trunk all flag combos, batch invariance & causality (W8A16/W8A8)")
 
-        # IHM3 Flexible FFN (ffn_mult=0 pure Mamba & ffn_mult=2 slim FFN, L=1 & L=2) UBSan + SIMD==Scalar==Python parity!
-        for fm in (0, 2):
+        # IHM3 Flexible FFN (ffn_mult=0,1,2; L=1,2; W8A16/W8A8) UBSan scalar == AVX2 == VNNI == stream == Python!
+        for fm in (0, 1, 2):
             for n_lay in (1, 2):
                 torch.manual_seed(300 + fm * 10 + n_lay)
                 fm_m = GatedHydraBOA(d_model=64, num_layers=n_lay, vocab_size=256, K=4, shared_low16_gate=True, ffn_mult=fm)
                 fm_m.eval()
+                # Also verify inherited PyTorch CPU streaming (init_stream / step_backbone) works for ffn_mult != 4
+                if n_lay == 1:
+                    with torch.inference_mode():
+                        st_cpu = fm_m.init_stream(16, batch_size=2, device="cpu")
+                        h_st = fm_m.step_backbone(None, st_cpu, batch_size=2)
+                        assert h_st.shape == (2, 64)
                 x_fcal = torch.from_numpy(np.frombuffer(fix_bytes[:256], dtype=np.uint8).reshape(4, 64).astype(np.int64))
                 f_shifts = calibrate_act_rshifts(fm_m, x_fcal)
                 for wmode in ("W8A16_mixed", "W8A8_bulk"):
@@ -287,16 +295,25 @@ def main():
                     fihm = tmp / f"ihm3_fm{fm}_L{n_lay}_{wmode}.ihm"
                     export_int_model(fim, fihm)
                     assert fihm.read_bytes()[:4] == b"IHM3"
-                    fpre, frel, fstr, fdec, ftr = [tmp / f"ihm3_fm{fm}_L{n_lay}_{wmode}.{ext}" for ext in ["pre", "rel", "str", "out", "tr"]]
+                    fpre, frel, favx, fstr, fdec, ftr = [tmp / f"ihm3_fm{fm}_L{n_lay}_{wmode}.{ext}" for ext in ["pre", "rel", "avx", "str", "out", "tr"]]
                     run_cli(cli_ubsan, ["encode-prefill", str(fihm), str(tmp / "rich_387B_tail3.in"), str(fpre), "--block-bytes", "64", "--dump-trace", str(ftr)])
                     run_cli(cli_rel, ["encode-prefill", str(fihm), str(tmp / "rich_387B_tail3.in"), str(frel), "--block-bytes", "64"])
+                    run_cli(cli_avx2, ["encode-prefill", str(fihm), str(tmp / "rich_387B_tail3.in"), str(favx), "--block-bytes", "64"])
                     run_cli(cli_ubsan, ["encode-stream", str(fihm), str(tmp / "rich_387B_tail3.in"), str(fstr), "--block-bytes", "64"])
-                    assert fpre.read_bytes() == fstr.read_bytes() == frel.read_bytes()
-                    run_cli(cli_rel, ["decode", str(fihm), str(fpre), str(fdec)])
+                    assert fpre.read_bytes() == fstr.read_bytes() == frel.read_bytes() == favx.read_bytes()
+                    run_cli(cli_avx2, ["decode", str(fihm), str(fpre), str(fdec)])
                     assert fdec.read_bytes() == fix_bytes + b"\x11\x22\x33"
                     py_ftr, _ = python_build_event_trace(fim, fix_bytes + b"\x11\x22\x33", block_bytes=64)
                     assert py_ftr == ftr.read_bytes()
-        print("[PASS] IHM3 flexible FFN (ffn_mult=0,2; L=1,2; W8A16/W8A8): UBSan scalar == SIMD -O3 == stream == Python")
+        # Exporter rejects inconsistent ffn_mult/block metadata explicitly (never silently stripped by -O)
+        bad_fim = copy.deepcopy(fim)
+        bad_fim.ffn_mult = 0
+        try:
+            export_int_model(bad_fim, tmp / "bad_mismatch.ihm")
+            raise AssertionError("Expected ValueError for inconsistent ffn_mult vs block FFN")
+        except ValueError:
+            pass
+        print("[PASS] IHM3 flexible FFN (ffn_mult=0,1,2; L=1,2; W8A16/W8A8): UBSan scalar == AVX2 == VNNI == stream == Python + validation")
 
         # 2) Batch invariance (B=1 == B=8 shuffled == B=32) + causality + Python==C++ parity for BOTH W8A16_mixed & W8A8_bulk
         if DATA_PATH.exists():

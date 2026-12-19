@@ -70,7 +70,7 @@ HD static inline int64_t floor_rshift_i64(int64_t x, int shift) {
 }
 
 HD static inline int64_t q_shift_round(int64_t x, int shift) {
-    if (shift == 0) return x;
+    if (shift <= 0) return x;
     return floor_rshift_i64(x + (1LL << (shift - 1)), shift);
 }
 
@@ -391,9 +391,12 @@ static inline int64_t avx2_hsum_epi32_to_i64(__m256i v) {
 static inline void avx2_accum_i8_i8(__m256i vx, __m256i vw, __m256i& acc, __m256i ones16) {
     __m256i aw = _mm256_abs_epi8(vw);
     __m256i sx = _mm256_sign_epi8(vx, vw);
-#if defined(__AVXVNNI__)
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
     (void)ones16;
     acc = _mm256_dpbusd_epi32(acc, aw, sx);
+#elif defined(__AVXVNNI__)
+    (void)ones16;
+    acc = _mm256_dpbusd_avx_epi32(acc, aw, sx);
 #else
     __m256i prod16 = _mm256_maddubs_epi16(aw, sx);
     acc = _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, ones16));
@@ -994,6 +997,9 @@ static inline IntHydraModelHost load_ihm1_model(const std::string& path) {
     r.read_vec_i16(m.silu_lut, SILU_LEN);
     r.read_vec_i16(m.gelu_lut, SILU_LEN);
     r.read_vec_u32(m.softplus_lut, SILU_LEN);
+    for (uint32_t v : m.softplus_lut) {
+        if (v > 0x7FFFFFFFU) throw std::runtime_error("softplus_lut entry exceeds INT32_MAX");
+    }
     r.read_vec_u32(m.exp_neg_lut, EXP_NEG_LEN);
     r.read_vec_u32(m.sm_exp_lut, SM_EXP_LEN);
     if (m.sm_exp_lut[0] == 0) throw std::runtime_error("sm_exp_lut[0] must be > 0");

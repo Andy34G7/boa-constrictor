@@ -54,7 +54,8 @@ class _FlexMambaBlock(nn.Module):
             raise ValueError(f"ffn_mult must be in (0, 1, 2, 4), got {ffn_mult}")
         self.ffn_mult = int(ffn_mult)
         self.ln1 = nn.LayerNorm(d_model)
-        if _HYDRA_IS_CUDA and _CudaMamba is not None:
+        self._is_cuda_mamba = bool(_HYDRA_IS_CUDA and _CudaMamba is not None)
+        if self._is_cuda_mamba:
             self.mamba = _CudaMamba(d_model=d_model)
         elif _CpuMamba is not None and _CpuMambaConfig is not None:
             cfg = _CpuMambaConfig(d_model=d_model, n_layers=0, use_cuda=False)
@@ -74,13 +75,30 @@ class _FlexMambaBlock(nn.Module):
 
     def forward(self, x, inference_params=None):
         y = self.ln1(x)
-        if _HYDRA_IS_CUDA:
+        if self._is_cuda_mamba:
             y = self.mamba(y, inference_params=inference_params)
         else:
             y = self.mamba(y)
         if self.ff is not None:
             y = self.ff(self.ln2(y))
         return x + y
+
+    def init_cache(self, batch_size: int, device):
+        if self._is_cuda_mamba or not hasattr(self.mamba, "config"):
+            raise RuntimeError("init_cache() is only supported on CPU mambapy backend")
+        d_inner = self.mamba.config.d_inner
+        d_conv = self.mamba.config.d_conv
+        inputs = torch.zeros(batch_size, d_inner, d_conv - 1, device=device)
+        return (None, inputs)
+
+    def step(self, x, cache):
+        if self._is_cuda_mamba or not hasattr(self.mamba, "step"):
+            raise RuntimeError("step() is only supported on CPU mambapy backend")
+        y = self.ln1(x)
+        y, cache = self.mamba.step(y, cache)
+        if self.ff is not None:
+            y = self.ff(self.ln2(y))
+        return x + y, cache
 
 
 def to_msb_bytes(raw_u8: np.ndarray) -> np.ndarray:
@@ -446,9 +464,10 @@ def main():
     if args.out_pt:
         torch.save(model.state_dict(), args.out_pt)
 
+    # Calibrate on the active model device BEFORE moving to CPU (so CUDA-only mamba_ssm works cleanly)
+    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * args.block_bytes)].reshape(-1, args.block_bytes).astype(np.int64)).to(args.device)
+    shifts = calibrate_act_rshifts(model.eval(), x_cal)
     model_cpu = model.to("cpu").eval()
-    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * args.block_bytes)].reshape(-1, args.block_bytes).astype(np.int64))
-    shifts = calibrate_act_rshifts(model_cpu, x_cal)
 
     z_on, l16_on, byp_on, thr = True, True, True, args.gate_thresh
     if args.auto_route:

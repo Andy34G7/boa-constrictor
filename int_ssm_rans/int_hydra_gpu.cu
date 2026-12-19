@@ -434,6 +434,97 @@ __device__ static inline void warp_cdf256_sym(
     }
 }
 
+// Register-only warp-parallel 256-way lazy CDF decode:
+// 5-step warp Hillis-Steele uint64 scan + 1 parallel division per lane + 3-step unrolled register binary search
+// on the single winning lane (4 sequential divisions vs 256, zero SMEM, zero stack frame!).
+// 100% bit-identical to warp_build_cdf256 + warp_find_symbol256 for all slots in [0..65535].
+__device__ static inline void warp_decode_cdf256_lazy(
+    const int16_t* s_logits,
+    const uint32_t* sm_lut,
+    uint32_t slot,
+    int lane,
+    uint32_t& sym_out,
+    uint32_t& start_out,
+    uint32_t& freq_out
+) {
+    int32_t lmax = static_cast<int32_t>(s_logits[lane * 8]);
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        int32_t v = static_cast<int32_t>(s_logits[lane * 8 + i]);
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        int32_t other = __shfl_down_sync(0xFFFFFFFFU, lmax, off);
+        if (other > lmax) lmax = other;
+    }
+    int64_t max_z = static_cast<int64_t>(__shfl_sync(0xFFFFFFFFU, lmax, 0));
+
+    uint32_t w_loc[8];
+    uint64_t lsum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int idx = lane * 8 + i;
+        int64_t d = max_z - static_cast<int64_t>(s_logits[idx]);
+        if (d < 0) d = 0;
+        if (d >= SM_EXP_LEN) d = SM_EXP_LEN - 1;
+        uint32_t wi = __ldg(sm_lut + d);
+        w_loc[i] = wi;
+        lsum += static_cast<uint64_t>(wi);
+    }
+
+    uint64_t incl = lsum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        unsigned long long prev = __shfl_up_sync(0xFFFFFFFFU, static_cast<unsigned long long>(incl), off);
+        if (lane >= off) incl += static_cast<uint64_t>(prev);
+    }
+    uint64_t S = static_cast<uint64_t>(__shfl_sync(0xFFFFFFFFU, static_cast<unsigned long long>(incl), 31));
+    uint64_t lane_P0 = incl - lsum;
+
+    constexpr uint64_t FREE_W = static_cast<uint64_t>(RANS_M - 256U);
+    uint32_t base_sym = static_cast<uint32_t>(lane * 8);
+    uint32_t c_lo = base_sym + static_cast<uint32_t>((FREE_W * lane_P0) / S);
+    uint32_t c_hi_next = __shfl_down_sync(0xFFFFFFFFU, c_lo, 1);
+    uint32_t c_hi = (lane == 31) ? RANS_M : c_hi_next;
+
+    uint32_t win_mask = __ballot_sync(0xFFFFFFFFU, (c_lo <= slot) && (slot < c_hi));
+    int win_lane = __ffs(static_cast<int>(win_mask)) - 1;
+
+    uint32_t sym = 0, st = 0, fr = 0;
+    if (lane == win_lane) {
+        uint32_t lo = 0U;
+        uint64_t p_lo = lane_P0;
+        uint32_t lo_c = c_lo;
+        uint32_t hi_c = c_hi;
+
+        uint64_t p4 = p_lo + static_cast<uint64_t>(w_loc[0]) + static_cast<uint64_t>(w_loc[1])
+                    + static_cast<uint64_t>(w_loc[2]) + static_cast<uint64_t>(w_loc[3]);
+        uint32_t c4 = (base_sym + 4U) + static_cast<uint32_t>((FREE_W * p4) / S);
+        if (c4 <= slot) { lo = 4U; p_lo = p4; lo_c = c4; } else { hi_c = c4; }
+
+        uint64_t p2 = p_lo + ((lo == 0U)
+            ? (static_cast<uint64_t>(w_loc[0]) + static_cast<uint64_t>(w_loc[1]))
+            : (static_cast<uint64_t>(w_loc[4]) + static_cast<uint64_t>(w_loc[5])));
+        uint32_t c2 = (base_sym + lo + 2U) + static_cast<uint32_t>((FREE_W * p2) / S);
+        if (c2 <= slot) { lo += 2U; p_lo = p2; lo_c = c2; } else { hi_c = c2; }
+
+        uint32_t w_step = (lo == 0U) ? w_loc[0]
+                        : ((lo == 2U) ? w_loc[2]
+                        : ((lo == 4U) ? w_loc[4] : w_loc[6]));
+        uint64_t p1 = p_lo + static_cast<uint64_t>(w_step);
+        uint32_t c1 = (base_sym + lo + 1U) + static_cast<uint32_t>((FREE_W * p1) / S);
+        if (c1 <= slot) { lo += 1U; lo_c = c1; } else { hi_c = c1; }
+
+        sym = base_sym + lo;
+        st = lo_c;
+        fr = hi_c - lo_c;
+    }
+    sym_out = __shfl_sync(0xFFFFFFFFU, sym, win_lane);
+    start_out = __shfl_sync(0xFFFFFFFFU, st, win_lane);
+    freq_out = __shfl_sync(0xFFFFFFFFU, fr, win_lane);
+}
+
 // Lockstep multi-block warp-cooperative QLinear: loads each weight word ONCE across G active blocks!
 template <uint32_t G, uint32_t STRIDE_X, uint32_t STRIDE_OUT, uint32_t STRIDE_XQ>
 __device__ static inline void warp_qlinear_row_multi(
@@ -736,14 +827,14 @@ __global__ void ker_qlinear_batch_i8_wmma(
     constexpr uint32_t BM = 64;
     constexpr uint32_t BN = 64;
     constexpr uint32_t BK = 32;
-    constexpr uint32_t LDK = 48; // 32 + 16 pad: 16B-aligned rows, bank-conflict-free for WMMA
+    constexpr uint32_t LDK = 32; // Split into 2 K=16 sub-tiles with stride 32 -> every WMMA pointer is 32B-aligned!
 
-    __shared__ alignas(16) union {
+    __shared__ alignas(32) union {
         struct {
-            alignas(16) signed char X[BM][LDK];
-            alignas(16) signed char W[BN][LDK];
+            alignas(32) signed char X[2][BM][LDK]; // 2 * 64 * 32 = 4096 B
+            alignas(32) signed char W[2][BN][LDK]; // 2 * 64 * 32 = 4096 B
         } ab;
-        alignas(16) int32_t C[BM][BN];
+        alignas(32) int32_t C[BM][BN];             // 64 * 64 * 4 = 16384 B
     } smem;
 
     const uint32_t row0 = blockIdx.x * BM;
@@ -753,6 +844,8 @@ __global__ void ker_qlinear_batch_i8_wmma(
     const uint32_t wm = wid >> 1;     // 0..1
     const uint32_t wn = wid & 1U;     // 0..1
     const uint32_t tx = tid & 31U;    // 0..31 (along K)
+    const uint32_t kh_t = tx >> 4;    // 0 or 1 (which K=16 sub-tile)
+    const uint32_t kl_t = tx & 15U;   // 0..15
     const uint32_t ty = tid >> 5;     // 0..3
     const int rshift = static_cast<int>(ql.act_rshift);
 
@@ -773,25 +866,25 @@ __global__ void ker_qlinear_batch_i8_wmma(
             uint32_t gr = row0 + r;
             if (gr < M && gk < ql.in_dim) {
                 int16_t xv = X[static_cast<size_t>(gr) * ql.in_dim + gk];
-                smem.ab.X[r][tx] = static_cast<signed char>(clamp_i8_sym(q_shift_round(static_cast<int64_t>(xv), rshift)));
+                smem.ab.X[kh_t][r][kl_t] = static_cast<signed char>(clamp_i8_sym(q_shift_round(static_cast<int64_t>(xv), rshift)));
             } else {
-                smem.ab.X[r][tx] = 0;
+                smem.ab.X[kh_t][r][kl_t] = 0;
             }
             uint32_t gn = col0 + r;
-            smem.ab.W[r][tx] = (gn < ql.out_dim && gk < ql.in_dim)
+            smem.ab.W[kh_t][r][kl_t] = (gn < ql.out_dim && gk < ql.in_dim)
                 ? static_cast<signed char>(__ldg(ql.w_q + static_cast<size_t>(gn) * ql.in_dim + gk))
                 : static_cast<signed char>(0);
         }
         __syncthreads();
 
         #pragma unroll
-        for (uint32_t kk = 0; kk < BK; kk += 16U) {
+        for (uint32_t kh = 0; kh < 2U; ++kh) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a_frag[2];
             wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b_frag[2];
-            wmma::load_matrix_sync(a_frag[0], &smem.ab.X[wm * 32U + 0U][kk], LDK);
-            wmma::load_matrix_sync(a_frag[1], &smem.ab.X[wm * 32U + 16U][kk], LDK);
-            wmma::load_matrix_sync(b_frag[0], &smem.ab.W[wn * 32U + 0U][kk], LDK);
-            wmma::load_matrix_sync(b_frag[1], &smem.ab.W[wn * 32U + 16U][kk], LDK);
+            wmma::load_matrix_sync(a_frag[0], &smem.ab.X[kh][wm * 32U + 0U][0], LDK);
+            wmma::load_matrix_sync(a_frag[1], &smem.ab.X[kh][wm * 32U + 16U][0], LDK);
+            wmma::load_matrix_sync(b_frag[0], &smem.ab.W[kh][wn * 32U + 0U][0], LDK);
+            wmma::load_matrix_sync(b_frag[1], &smem.ab.W[kh][wn * 32U + 16U][0], LDK);
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 #pragma unroll
@@ -803,7 +896,7 @@ __global__ void ker_qlinear_batch_i8_wmma(
         __syncthreads();
     }
 
-    // Store 64x64 int32 tile into unioned SMEM, then cooperatively requantize & write coalesced outputs
+    // Store 64x64 int32 tile into unioned 32B-aligned SMEM, then cooperatively requantize & write coalesced outputs
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         #pragma unroll
@@ -827,6 +920,7 @@ __global__ void ker_qlinear_batch_i8_wmma(
     }
 #else
     (void)ql; (void)X; (void)Out; (void)M;
+    __trap(); // Guard: never silently no-op if launched on a < sm_75 binary image
 #endif
 }
 
@@ -1109,7 +1203,7 @@ __global__ void ker_routed_eval_words(
     uint32_t n_w = gridDim.y;
     int lane = threadIdx.x;
 
-    // Compact shared memory (~4.1 KB -> maximum SM occupancy; zero CDF array via warp_cdf256_sym!)
+    // Compact shared memory (~4.5 KB -> high SM occupancy; zero CDF array via warp_cdf256_sym!)
     __shared__ int16_t s_H[256];
     __shared__ int16_t s_h1[256];
     __shared__ int16_t s_logits[256];
@@ -1349,7 +1443,7 @@ __global__ void ker_pack_rans_blocks(
 }
 
 // ── STREAMING DECODE KERNEL (1 warp per independent block, parallel across N_blocks!) ──
-// Templated on <MAX_D, MAX_ED>: <64, 128> uses ~4.2 KB SMEM (~15 warps/SM on T4), <256, 256> handles wider models.
+// Templated on <MAX_D, MAX_ED>: <64, 128> uses ~2.6 KB SMEM (16 warps/SM on T4), <128, 256> and <256, 512> handle wider models.
 template <uint32_t MAX_D, uint32_t MAX_ED>
 __global__ void ker_routed_decode_warp(
     IntHydraModelDev m,
@@ -1376,17 +1470,8 @@ __global__ void ker_routed_decode_warp(
     __shared__ int16_t s_H[MAX_D];
     __shared__ int16_t s_ln[MAX_D];
     __shared__ int16_t s_h1[MAX_D];
-    __shared__ union {
-        struct {
-            int16_t inp[4 * MAX_D]; // also aliased as s_ffh[4*MAX_D] during FF1->GELU->FF2
-            alignas(4) int8_t xq[4 * MAX_D];
-        } lin;
-        struct {
-            uint32_t w[256];
-            uint32_t cdf[257];
-            uint64_t lane_pref[33];
-        } cdfw;
-    } u_big;
+    __shared__ int16_t s_inp[4 * MAX_D]; // also aliased as s_ffh[4*MAX_D] during FF1->GELU->FF2
+    __shared__ alignas(4) int8_t s_xq[4 * MAX_D];
     __shared__ union {
         struct {
             int16_t xs[MAX_ED];
@@ -1403,16 +1488,13 @@ __global__ void ker_routed_decode_warp(
         int16_t logits[256];
     } u_mid;
     __shared__ uint32_t s_cdf2[3];
-    __shared__ uint32_t s_found;
     __shared__ uint32_t s_slot;
     __shared__ uint8_t s_prev_w[4];
     __shared__ uint8_t s_cur_w[4];
     __shared__ int s_done_word;
     __shared__ int s_err;
 
-    int16_t* s_inp = u_big.lin.inp;
-    int16_t* s_ffh = u_big.lin.inp;
-    int8_t* s_xq = u_big.lin.xq;
+    int16_t* s_ffh = s_inp;
     int16_t* s_xs = u_mid.mamba.xs;
     int16_t* s_zs = u_mid.mamba.zs;
     int16_t* s_xz = u_mid.mamba.sub.xz;
@@ -1420,9 +1502,6 @@ __global__ void ker_routed_decode_warp(
     int16_t* s_dt = u_mid.mamba.sub.ssm.dt;
     int16_t* s_gated = u_mid.mamba.sub.ssm.gated;
     int16_t* s_logits = u_mid.logits;
-    uint32_t* s_w = u_big.cdfw.w;
-    uint32_t* s_cdf = u_big.cdfw.cdf;
-    uint64_t* s_lane_pref = u_big.cdfw.lane_pref;
 
     const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv, NL = m.num_layers;
     // Coalesced [NL, DC-1, ED] and [NL, N, ED] state layouts per block (adjacent lanes read adjacent ed!)
@@ -1459,16 +1538,20 @@ __global__ void ker_routed_decode_warp(
         return;
     }
 
-    auto rans_advance_lane0 = [&](uint32_t sym, const uint32_t* cdf_tbl) -> bool {
+    auto rans_advance_sf_lane0 = [&](uint32_t start, uint32_t freq) -> bool {
         uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
-        uint32_t start = cdf_tbl[sym];
-        uint32_t freq = cdf_tbl[sym + 1] - start;
         state = static_cast<uint64_t>(freq) * (state >> RANS_P) + static_cast<uint64_t>(slot - start);
         if (state < RANS_L) {
             if (ridx >= nrw) return false;
             state = (state << 32) | static_cast<uint64_t>(rwords[ridx++]);
         }
         return true;
+    };
+
+    auto rans_advance_lane0 = [&](uint32_t sym, const uint32_t* cdf_tbl) -> bool {
+        uint32_t start = cdf_tbl[sym];
+        uint32_t freq = cdf_tbl[sym + 1] - start;
+        return rans_advance_sf_lane0(start, freq);
     };
 
     auto warp_decode_head = [&](int k) -> uint8_t {
@@ -1482,15 +1565,15 @@ __global__ void ker_routed_decode_warp(
         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) if (s_h1[d] < 0) s_h1[d] = 0;
         __syncwarp();
         warp_qlinear_row(m.head_fc2[k], s_h1, s_logits, s_xq, lane);
-        warp_build_cdf256(s_logits, m.sm_exp_lut, s_w, s_cdf, s_lane_pref, lane);
         if (lane == 0) s_slot = static_cast<uint32_t>(state & (RANS_M - 1));
         __syncwarp();
-        uint32_t sym = warp_find_symbol256(s_cdf, s_slot, &s_found, lane);
+        uint32_t sym = 0, st_c = 0, fr_c = 0;
+        warp_decode_cdf256_lazy(s_logits, m.sm_exp_lut, s_slot, lane, sym, st_c, fr_c);
         if (lane == 0) {
             st.head_exec[k]++;
             st.cdf_builds++;
             st.rans_events++;
-            if (!rans_advance_lane0(sym, s_cdf)) s_err = 1;
+            if (!rans_advance_sf_lane0(st_c, fr_c)) s_err = 1;
         }
         __syncwarp();
         return static_cast<uint8_t>(sym);
@@ -1716,6 +1799,39 @@ __global__ void ker_routed_decode_warp(
     }
 }
 
+// Trivially default-constructible POD mirror of ih::BlockStats (required by strict C++17 / clang++ -x cuda __shared__ rules)
+struct BlockStatsPod {
+    uint64_t head_exec[4];
+    uint64_t cdf_builds;
+    uint64_t rans_events;
+    uint64_t zero_hits;
+    uint64_t zero_misses;
+    uint64_t low16_hits;
+    uint64_t low16_misses;
+    uint64_t raw_bypass_words;
+    uint64_t raw_side_bytes;
+
+    __device__ inline void zero() {
+        head_exec[0] = head_exec[1] = head_exec[2] = head_exec[3] = 0ULL;
+        cdf_builds = rans_events = zero_hits = zero_misses = 0ULL;
+        low16_hits = low16_misses = raw_bypass_words = raw_side_bytes = 0ULL;
+    }
+
+    __device__ inline BlockStats to_stats() const {
+        BlockStats s{};
+        for (int i = 0; i < 4; ++i) s.head_exec[i] = head_exec[i];
+        s.cdf_builds = cdf_builds;
+        s.rans_events = rans_events;
+        s.zero_hits = zero_hits;
+        s.zero_misses = zero_misses;
+        s.low16_hits = low16_hits;
+        s.low16_misses = low16_misses;
+        s.raw_bypass_words = raw_bypass_words;
+        s.raw_side_bytes = raw_side_bytes;
+        return s;
+    }
+};
+
 // ── LOCKSTEP MULTI-BLOCK WARP DECODE KERNEL (1 warp decodes G blocks in lockstep!) ──
 // Loads EVERY backbone & head weight word ONCE across G blocks (cutting weight L1/L2 traffic up to Gx)
 // and eliminates inter-warp phase desynchronization under causal routing!
@@ -1745,17 +1861,8 @@ __global__ void ker_routed_decode_warp_multi(
     __shared__ int16_t s_H[G][MAX_D];
     __shared__ int16_t s_ln[G][MAX_D];
     __shared__ int16_t s_h1[G][MAX_D];
-    __shared__ union {
-        struct {
-            int16_t inp[G][4 * MAX_D]; // also aliased as s_ffh[G][4*MAX_D] during FF1->GELU->FF2
-            alignas(4) int8_t xq[G][4 * MAX_D];
-        } lin;
-        struct {
-            uint32_t w[256];
-            uint32_t cdf[257];
-            uint64_t lane_pref[33];
-        } cdfw;
-    } u_big;
+    __shared__ int16_t s_inp_arr[G][4 * MAX_D]; // also aliased as s_ffh during FF1->GELU->FF2
+    __shared__ alignas(4) int8_t s_xq_arr[G][4 * MAX_D];
     __shared__ union {
         struct {
             int16_t xs[G][MAX_ED];
@@ -1782,20 +1889,19 @@ __global__ void ker_routed_decode_warp_multi(
     __shared__ uint32_t s_raw_pos[G];
     __shared__ uint32_t s_nrb[G];
     __shared__ uint32_t s_nw[G];
-    __shared__ BlockStats s_st[G];
+    __shared__ BlockStatsPod s_st[G];
     __shared__ uint8_t s_prev_w[G][4];
     __shared__ uint8_t s_cur_w[G][4];
     __shared__ uint32_t s_cdf2[3];
-    __shared__ uint32_t s_found;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_valid_mask;
     __shared__ uint32_t s_err_mask;
     __shared__ uint32_t s_done_mask;
     __shared__ uint32_t s_max_nw;
 
-    int16_t* s_inp = &u_big.lin.inp[0][0];
-    int16_t* s_ffh = &u_big.lin.inp[0][0];
-    int8_t* s_xq = &u_big.lin.xq[0][0];
+    int16_t* s_inp = &s_inp_arr[0][0];
+    int16_t* s_ffh = &s_inp_arr[0][0];
+    int8_t* s_xq = &s_xq_arr[0][0];
     int16_t* s_xs = &u_mid.mamba.xs[0][0];
     int16_t* s_zs = &u_mid.mamba.zs[0][0];
     int16_t* s_xz = &u_mid.mamba.sub.xz[0][0];
@@ -1803,9 +1909,6 @@ __global__ void ker_routed_decode_warp_multi(
     int16_t* s_dt = &u_mid.mamba.sub.ssm.dt[0][0];
     int16_t* s_gated = &u_mid.mamba.sub.ssm.gated[0][0];
     int16_t* s_logits = &u_mid.logits[0][0];
-    uint32_t* s_w = u_big.cdfw.w;
-    uint32_t* s_cdf = u_big.cdfw.cdf;
-    uint64_t* s_lane_pref = u_big.cdfw.lane_pref;
 
     const uint32_t D = m.d_model, ED = m.d_inner, N = m.d_state, R = m.dt_rank, DC = m.d_conv, NL = m.num_layers;
     const size_t conv_blk_stride = static_cast<size_t>(NL) * (DC - 1) * ED;
@@ -1825,7 +1928,7 @@ __global__ void ker_routed_decode_warp_multi(
                 if (s_nw[g] > mnw) mnw = s_nw[g];
                 s_out_base[g] = d_out_raw + static_cast<size_t>(blk_word_offs[b]) * 4;
                 s_raw_pos[g] = 0U;
-                s_st[g] = BlockStats{};
+                s_st[g].zero();
                 if (s_nrw[g] < 2U) {
                     em |= (1U << g);
                     s_state[g] = 0ULL;
@@ -1854,11 +1957,9 @@ __global__ void ker_routed_decode_warp_multi(
     }
     __syncwarp();
 
-    auto rans_advance_lane0 = [&](uint32_t g, uint32_t sym, const uint32_t* cdf_tbl) -> bool {
+    auto rans_advance_sf_lane0 = [&](uint32_t g, uint32_t start, uint32_t freq) -> bool {
         uint64_t stv = s_state[g];
         uint32_t slot = static_cast<uint32_t>(stv & (RANS_M - 1));
-        uint32_t start = cdf_tbl[sym];
-        uint32_t freq = cdf_tbl[sym + 1] - start;
         stv = static_cast<uint64_t>(freq) * (stv >> RANS_P) + static_cast<uint64_t>(slot - start);
         if (stv < RANS_L) {
             if (s_ridx[g] >= s_nrw[g]) return false;
@@ -1868,12 +1969,18 @@ __global__ void ker_routed_decode_warp_multi(
         return true;
     };
 
+    auto rans_advance_lane0 = [&](uint32_t g, uint32_t sym, const uint32_t* cdf_tbl) -> bool {
+        uint32_t start = cdf_tbl[sym];
+        uint32_t freq = cdf_tbl[sym + 1] - start;
+        return rans_advance_sf_lane0(g, start, freq);
+    };
+
     auto warp_decode_head_multi = [&](int k, uint32_t mask) {
         if (mask == 0U) return;
         #pragma unroll
         for (uint32_t g = 0; g < G; ++g) {
             if (mask & (1U << g)) {
-                int16_t* dst = &u_big.lin.inp[g][0];
+                int16_t* dst = &s_inp_arr[g][0];
                 for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) dst[d] = s_H[g][d];
                 for (int j = 0; j < k; ++j) {
                     const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[g][j]) * D;
@@ -1891,20 +1998,20 @@ __global__ void ker_routed_decode_warp_multi(
         }
         __syncwarp();
         warp_qlinear_row_multi<G, MAX_D, 256U, 4 * MAX_D>(m.head_fc2[k], &s_h1[0][0], s_logits, s_xq, mask, lane);
-        // Decode each active slot using its precomputed logits in u_mid.logits[g] (reusing u_big.cdfw safely)
+        // Decode each active slot via register-only warp_decode_cdf256_lazy (zero SMEM!)
         #pragma unroll
         for (uint32_t g = 0; g < G; ++g) {
             if (mask & (1U << g)) {
-                warp_build_cdf256(&u_mid.logits[g][0], m.sm_exp_lut, s_w, s_cdf, s_lane_pref, lane);
                 if (lane == 0) s_slot = static_cast<uint32_t>(s_state[g] & (RANS_M - 1));
                 __syncwarp();
-                uint32_t sym = warp_find_symbol256(s_cdf, s_slot, &s_found, lane);
+                uint32_t sym = 0, st_c = 0, fr_c = 0;
+                warp_decode_cdf256_lazy(&u_mid.logits[g][0], m.sm_exp_lut, s_slot, lane, sym, st_c, fr_c);
                 if (lane == 0) {
                     s_cur_w[g][k] = static_cast<uint8_t>(sym);
                     s_st[g].head_exec[k]++;
                     s_st[g].cdf_builds++;
                     s_st[g].rans_events++;
-                    if (!rans_advance_lane0(g, sym, s_cdf)) s_err_mask |= (1U << g);
+                    if (!rans_advance_sf_lane0(g, st_c, fr_c)) s_err_mask |= (1U << g);
                 }
                 __syncwarp();
             }
@@ -1938,7 +2045,7 @@ __global__ void ker_routed_decode_warp_multi(
                 if (alive & (1U << g)) {
                     for (uint32_t k = 0; k < 4; ++k) {
                         const int16_t* emb = m.byte_embed_q10 + static_cast<size_t>(s_prev_w[g][k]) * D;
-                        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) u_big.lin.inp[g][k * D + d] = __ldg(emb + d);
+                        for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) s_inp_arr[g][k * D + d] = __ldg(emb + d);
                     }
                 }
             }
@@ -2050,7 +2157,7 @@ __global__ void ker_routed_decode_warp_multi(
                 for (uint32_t g = 0; g < G; ++g) {
                     if (alive & (1U << g)) {
                         for (uint32_t i = static_cast<uint32_t>(lane); i < ff_dim; i += 32U) {
-                            u_big.lin.inp[g][i] = lut_gelu(u_big.lin.inp[g][i], m.gelu_lut);
+                            s_inp_arr[g][i] = lut_gelu(s_inp_arr[g][i], m.gelu_lut);
                         }
                     }
                 }
@@ -2132,9 +2239,9 @@ __global__ void ker_routed_decode_warp_multi(
                         const int16_t* e0 = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[g][0]) * D;
                         const int16_t* e1 = m.byte_embed_q10 + static_cast<size_t>(s_cur_w[g][1]) * D;
                         for (uint32_t d = static_cast<uint32_t>(lane); d < D; d += 32U) {
-                            u_big.lin.inp[g][d] = s_H[g][d];
-                            u_big.lin.inp[g][D + d] = __ldg(e0 + d);
-                            u_big.lin.inp[g][2 * D + d] = __ldg(e1 + d);
+                            s_inp_arr[g][d] = s_H[g][d];
+                            s_inp_arr[g][D + d] = __ldg(e0 + d);
+                            s_inp_arr[g][2 * D + d] = __ldg(e1 + d);
                         }
                     }
                 }
@@ -2255,7 +2362,7 @@ __global__ void ker_routed_decode_warp_multi(
                 uint32_t b = b_base + g;
                 bool ok = !(s_err_mask & (1U << g)) && (s_raw_pos[g] == s_nrb[g]) && (s_ridx[g] == s_nrw[g]) && (s_state[g] == RANS_L);
                 d_ok_flags[b] = ok ? 1 : 0;
-                d_stats[b] = s_st[g];
+                d_stats[b] = s_st[g].to_stats();
             }
         }
     }
@@ -2281,7 +2388,7 @@ static void launch_qlinear(QLinearDev ql, const int16_t* d_X, int16_t* d_Out, ui
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        std::cerr << "Usage: int_hydra_gpu <encode|decode> <model.ihm> <in> <out> [--block-bytes N] [--max-batch-blocks B] [--decode-group 0|1|2|4] [--no-wmma] [--profile]\n";
+        std::cerr << "Usage: int_hydra_gpu <encode|decode> <model.ihm> <in> <out> [--block-bytes N] [--max-batch-blocks B] [--decode-group 1|2|4] [--no-wmma] [--profile]\n";
         return 2;
     }
     std::string mode = argv[1];
@@ -2291,7 +2398,7 @@ int main(int argc, char** argv) {
     uint32_t block_bytes = 3840;
     uint32_t max_batch_blocks = 512; // ~1.97 MB/wave -> ~1.6 GiB VRAM peak on T4 even for 50 MB+ files
     bool user_set_max_batch = false;
-    uint32_t decode_group = 0; // 0 = auto (G=4 for D<=64, G=2 for D<=128, G=1 for D=256)
+    uint32_t decode_group = 1; // Default G=1 (highest occupancy on T4); explicit 2 or 4 optional
     bool no_wmma = false;
     bool profile = false;
 
@@ -2304,8 +2411,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--decode-group" && i + 1 < argc) {
             decode_group = static_cast<uint32_t>(std::stoul(argv[++i]));
-            if (decode_group != 0 && decode_group != 1 && decode_group != 2 && decode_group != 4) {
-                std::cerr << "ERROR: --decode-group must be 0, 1, 2, or 4\n";
+            if (decode_group != 1 && decode_group != 2 && decode_group != 4) {
+                std::cerr << "ERROR: --decode-group must be 1, 2, or 4\n";
                 return 2;
             }
         }
@@ -2319,7 +2426,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetDevice(&dev_id));
         cudaDeviceProp dev_prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&dev_prop, dev_id));
-        const bool use_wmma = (!no_wmma) && ((dev_prop.major * 10 + dev_prop.minor) >= 75);
+        cudaFuncAttributes wmma_attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&wmma_attr, ker_qlinear_batch_i8_wmma));
+        const bool use_wmma = (!no_wmma)
+                           && ((dev_prop.major * 10 + dev_prop.minor) >= 75)
+                           && (wmma_attr.binaryVersion >= 75);
 
         IntHydraModelHost m = load_ihm1_model(model_path);
         DeviceModelOwner dmod(m);
@@ -2583,10 +2694,10 @@ int main(int argc, char** argv) {
             print_json_metrics("gpu-encode", orig_len, out_buf.size(), m.model_file_bytes, gpu_ms, block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
-                    "{\"profile\":\"gpu-encode\",\"max_batch_blocks\":%u,\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,"
+                    "{\"profile\":\"gpu-encode\",\"max_batch_blocks\":%u,\"use_wmma\":%s,\"h2d_ms\":%.3f,\"pre_ssm_gemm_ms\":%.3f,"
                     "\"ssm_scan_ms\":%.3f,\"post_ssm_gemm_ms\":%.3f,\"routed_rans_ms\":%.3f,\"d2h_ms\":%.3f,"
                     "\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
-                    max_batch_blocks, h2d_ms, pre_gemm_ms, ssm_ms, post_gemm_ms, routed_ms, d2h_ms, gpu_ms, wall_ms);
+                    max_batch_blocks, use_wmma ? "true" : "false", h2d_ms, pre_gemm_ms, ssm_ms, post_gemm_ms, routed_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else if (mode == "decode") {
@@ -2681,13 +2792,12 @@ int main(int argc, char** argv) {
                     CUDA_CHECK(cudaEventRecord(ev1));
 
                     if (m.d_model <= 64U && m.d_inner <= 128U) {
-                        uint32_t g = (decode_group == 0U) ? 4U : decode_group;
-                        if (g == 4U) {
+                        if (decode_group == 4U) {
                             ker_routed_decode_warp_multi<64U, 128U, 4U><<<(nb + 3U) >> 2, 32>>>(
                                 dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                                 nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
                             );
-                        } else if (g == 2U) {
+                        } else if (decode_group == 2U) {
                             ker_routed_decode_warp_multi<64U, 128U, 2U><<<(nb + 1U) >> 1, 32>>>(
                                 dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                                 nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
@@ -2699,8 +2809,9 @@ int main(int argc, char** argv) {
                             );
                         }
                     } else if (m.d_model <= 128U && m.d_inner <= 256U) {
-                        uint32_t g = (decode_group == 0U || decode_group > 2U) ? 2U : decode_group;
-                        if (g == 2U) {
+                        if (decode_group == 4U) {
+                            throw std::runtime_error("--decode-group 4 is only supported for d_model <= 64, d_inner <= 128");
+                        } else if (decode_group == 2U) {
                             ker_routed_decode_warp_multi<128U, 256U, 2U><<<(nb + 1U) >> 1, 32>>>(
                                 dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                                 nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
@@ -2712,6 +2823,9 @@ int main(int argc, char** argv) {
                             );
                         }
                     } else {
+                        if (decode_group != 1U) {
+                            throw std::runtime_error("--decode-group > 1 is not supported for d_model > 128");
+                        }
                         ker_routed_decode_warp<256U, 512U><<<nb, 32>>>(
                             dmod.d, d_wo, d_nw, d_ri, d_ro, d_rl, d_rawi, d_rawo, d_rawl,
                             nb, d_conv_st, d_ssm_st, d_out, d_ok, d_st
@@ -2761,8 +2875,8 @@ int main(int argc, char** argv) {
             print_json_metrics("gpu-decode", h.orig_len, in_buf.size(), m.model_file_bytes, gpu_ms, h.block_bytes, 1, tot);
             if (profile) {
                 std::fprintf(stderr,
-                    "{\"profile\":\"gpu-decode\",\"max_batch_blocks\":%u,\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
-                    dec_batch_blocks, h2d_ms, dec_ms, d2h_ms, gpu_ms, wall_ms);
+                    "{\"profile\":\"gpu-decode\",\"max_batch_blocks\":%u,\"decode_group\":%u,\"h2d_ms\":%.3f,\"decode_kernel_ms\":%.3f,\"d2h_ms\":%.3f,\"gpu_total_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                    dec_batch_blocks, decode_group, h2d_ms, dec_ms, d2h_ms, gpu_ms, wall_ms);
             }
             return 0;
         } else {

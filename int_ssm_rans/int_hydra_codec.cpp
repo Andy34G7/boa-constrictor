@@ -143,7 +143,7 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
     for (uint32_t l = 0; l < m.num_layers; ++l) {
         const MambaBlockHost& blk = m.blocks[l];
         for (int t = 0; t < T; ++t) {
-            int_layernorm_row(x_seq.data() + t * D, blk.ln1_g.data(), blk.ln1_b.data(), ln1_seq.data() + t * D, D);
+            int_layernorm_row(x_seq.data() + static_cast<size_t>(t) * D, blk.ln1_g.data(), blk.ln1_b.data(), ln1_seq.data() + static_cast<size_t>(t) * D, D);
         }
         blk.in_proj.forward_batch(ln1_seq.data(), xz_seq.data(), T);
 
@@ -165,7 +165,7 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
 
         blk.x_proj.forward_batch(xs_seq.data(), deltaBC_seq.data(), T);
         for (int t = 0; t < T; ++t) {
-            std::memcpy(dt_in.data() + t * R, deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N), R * sizeof(int16_t));
+            std::memcpy(dt_in.data() + static_cast<size_t>(t) * R, deltaBC_seq.data() + static_cast<size_t>(t) * (R + 2 * N), R * sizeof(int16_t));
         }
         blk.dt_proj.forward_batch(dt_in.data(), dt_pre_seq.data(), T);
 
@@ -205,7 +205,7 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
         blk.out_proj.forward_batch(gated_seq.data(), m_out_seq.data(), T);
         if (m.ffn_mult > 0) {
             for (int t = 0; t < T; ++t) {
-                int_layernorm_row(m_out_seq.data() + t * D, blk.ln2_g.data(), blk.ln2_b.data(), ln2_seq.data() + t * D, D);
+                int_layernorm_row(m_out_seq.data() + static_cast<size_t>(t) * D, blk.ln2_g.data(), blk.ln2_b.data(), ln2_seq.data() + static_cast<size_t>(t) * D, D);
             }
             blk.ff1.forward_batch(ln2_seq.data(), ff_h_seq.data(), T);
             for (size_t i = 0; i < ff_h_seq.size(); ++i) ff_h_seq[i] = lut_gelu(ff_h_seq[i], m.gelu_lut.data());
@@ -222,7 +222,7 @@ static void prefill_backbone_block(const IntHydraModelHost& m, const uint8_t* wo
 
     H_all.resize(static_cast<size_t>(T) * D);
     for (int t = 0; t < T; ++t) {
-        int_layernorm_row(x_seq.data() + t * D, m.bnorm_g.data(), m.bnorm_b.data(), H_all.data() + t * D, D);
+        int_layernorm_row(x_seq.data() + static_cast<size_t>(t) * D, m.bnorm_g.data(), m.bnorm_b.data(), H_all.data() + static_cast<size_t>(t) * D, D);
     }
 }
 
@@ -291,7 +291,7 @@ static std::vector<uint32_t> rans16_encode_events_reverse(const std::vector<Rans
     uint64_t state = RANS_L;
     std::vector<uint32_t> out;
     out.reserve(events.size() / 2 + 16);
-    for (int i = static_cast<int>(events.size()) - 1; i >= 0; --i) {
+    for (size_t i = events.size(); i-- > 0;) {
         uint64_t start = events[i].start;
         uint64_t freq = events[i].freq;
         uint64_t max_state = ((RANS_L >> RANS_P) << 32) * freq;

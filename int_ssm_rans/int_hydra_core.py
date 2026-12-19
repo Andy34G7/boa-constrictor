@@ -502,6 +502,37 @@ class IntHydraModel:
 
 # ── Quantize from PyTorch HydraBOA (or GatedHydraBOA) ──
 
+def _mamba_dims(mamba: nn.Module) -> tuple[int, int, int, int]:
+    """Read (d_inner, d_state, dt_rank, d_conv) from either mambapy (mamba.config) or mamba_ssm (attrs)."""
+    src = getattr(mamba, "config", mamba)
+    return int(src.d_inner), int(src.d_state), int(src.dt_rank), int(src.d_conv)
+
+
+def _validate_model_dims(
+    *, d_model: int, d_inner: int, d_state: int, dt_rank: int, d_conv: int,
+    K: int, vocab_size: int, num_layers: int, ffn_mult: int,
+) -> None:
+    """Explicit runtime validation (never stripped by python -O) matching int_hydra_common.hpp loader."""
+    if not (1 <= num_layers <= 8):
+        raise ValueError(f"num_layers must be in [1..8], got {num_layers}")
+    if ffn_mult not in (0, 1, 2, 4):
+        raise ValueError(f"ffn_mult must be in (0, 1, 2, 4), got {ffn_mult}")
+    if K != 4:
+        raise ValueError(f"Unsupported K={K} (expected 4)")
+    if vocab_size != 256:
+        raise ValueError(f"Unsupported vocab_size={vocab_size} (expected 256)")
+    if d_model <= 0 or d_model > 256 or (d_model & (d_model - 1)) != 0:
+        raise ValueError(f"d_model must be a power of 2 in [1..256], got {d_model}")
+    if d_inner <= 0 or d_inner > 512:
+        raise ValueError(f"d_inner must be in [1..512], got {d_inner}")
+    if dt_rank <= 0 or d_state <= 0 or (dt_rank + 2 * d_state) > 128:
+        raise ValueError(f"Invalid dt_rank={dt_rank}, d_state={d_state} (must be >0 and dt_rank+2*d_state <= 128)")
+    if not (2 <= d_conv <= 8):
+        raise ValueError(f"d_conv must be in [2..8], got {d_conv}")
+    if ffn_mult * d_model > 1024:
+        raise ValueError(f"ffn_mult * d_model ({ffn_mult * d_model}) exceeds 1024")
+
+
 def quantize_hydra_from_torch(
     model: nn.Module,
     mode: str = "W8A16_mixed",
@@ -511,16 +542,19 @@ def quantize_hydra_from_torch(
     w8a16_layers: Optional[set[str]] = None,
 ) -> IntHydraModel:
     """
-    Convert a trained single-layer PyTorch HydraBOA / GatedHydraBOA into a frozen IntHydraModel.
+    Convert a trained PyTorch HydraBOA / GatedHydraBOA into a frozen IntHydraModel.
     mode:
       - 'W8A16_mixed': INT8 weights, INT16 Q10 activations everywhere (int32 SSM state)
       - 'W8A8_bulk'  : W8A8 on bulk layers; W8A16 on w8a16_layers (default: x_proj, dt_proj, out_proj)
       - 'W8A8_all'   : W8A8 on ALL linear layers (unless overridden by w8a16_layers)
     """
-    assert mode in {"W8A16_mixed", "W8A8_bulk", "W8A8_all"}
+    if mode not in {"W8A16_mixed", "W8A8_bulk", "W8A8_all"}:
+        raise ValueError(f"Unsupported mode: {mode}")
     n_layers = len(model.blocks)
-    assert 1 <= n_layers <= 8, f"IHM2 supports 1..8 backbone blocks, got {n_layers}"
-    assert int(model.K) == 4 and int(model.vocab_size) == 256, "IHM requires K=4, vocab_size=256"
+    d_model = int(model.d_model)
+    K = int(model.K)
+    V = int(model.vocab_size)
+    d_inner, d_state, dt_rank, d_conv = _mamba_dims(model.blocks[0].mamba)
     shifts = calib_act_rshift or {}
     keep_a16 = w8a16_layers if w8a16_layers is not None else (
         {"x_proj", "dt_proj", "out_proj"} if mode == "W8A8_bulk" else set()
@@ -538,15 +572,6 @@ def quantize_hydra_from_torch(
             return True, int(shifts[fallback_name])
         raise KeyError(f"Missing calibrated act_rshift for W8A8 layer '{layer_name}'")
 
-    d_model = int(model.d_model)
-    K = int(model.K)
-    V = int(model.vocab_size)
-    m0 = model.blocks[0].mamba
-    d_inner = int(m0.config.d_inner)
-    d_state = int(m0.config.d_state)
-    dt_rank = int(m0.config.dt_rank)
-    d_conv = int(m0.config.d_conv)
-
     def to_q10_i16(t: torch.Tensor) -> np.ndarray:
         return np.clip(np.rint(t.detach().cpu().float().numpy() * (1 << Q_ACT)), -32768, 32767).astype(np.int16)
 
@@ -561,10 +586,8 @@ def quantize_hydra_from_torch(
     detected_ffn_mult: Optional[int] = None
     for l_idx, blk in enumerate(model.blocks):
         mamba = blk.mamba
-        assert int(mamba.config.d_inner) == d_inner
-        assert int(mamba.config.d_state) == d_state
-        assert int(mamba.config.dt_rank) == dt_rank
-        assert int(mamba.config.d_conv) == d_conv
+        if _mamba_dims(mamba) != (d_inner, d_state, dt_rank, d_conv):
+            raise ValueError(f"Block {l_idx} mamba dims {_mamba_dims(mamba)} differ from block 0 {(d_inner, d_state, dt_rank, d_conv)}")
         pfx = f"blk{l_idx}."
         fb = (lambda n: n) if l_idx == 0 else (lambda n: None)
 
@@ -573,14 +596,17 @@ def quantize_hydra_from_torch(
             blk_ffn_mult = 0
         else:
             ff_hidden = int(blk_ff[0].out_features)
-            assert ff_hidden % d_model == 0, f"FFN hidden {ff_hidden} not a multiple of d_model {d_model}"
+            if ff_hidden % d_model != 0:
+                raise ValueError(f"FFN hidden {ff_hidden} not a multiple of d_model {d_model}")
             blk_ffn_mult = ff_hidden // d_model
-        assert blk_ffn_mult in (0, 1, 2, 4), f"Unsupported ffn_mult={blk_ffn_mult}"
-        assert blk_ffn_mult * d_model <= 1024, f"ffn_mult*d_model exceeds 1024"
         if detected_ffn_mult is None:
             detected_ffn_mult = blk_ffn_mult
-        else:
-            assert blk_ffn_mult == detected_ffn_mult, "All backbone layers must share the same ffn_mult"
+        elif blk_ffn_mult != detected_ffn_mult:
+            raise ValueError("All backbone layers must share the same ffn_mult")
+        _validate_model_dims(
+            d_model=d_model, d_inner=d_inner, d_state=d_state, dt_rank=dt_rank, d_conv=d_conv,
+            K=K, vocab_size=V, num_layers=n_layers, ffn_mult=blk_ffn_mult,
+        )
 
         cw = mamba.conv1d.weight.detach().cpu().float().numpy().reshape(d_inner, d_conv)
         cb = mamba.conv1d.bias.detach().cpu().float().numpy() if mamba.conv1d.bias is not None else np.zeros(d_inner, dtype=np.float32)
@@ -671,7 +697,7 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
     reg(model.chunk_proj, "chunk_proj")
     for l_idx, blk in enumerate(model.blocks):
         mamba = blk.mamba
-        dt_rank = int(mamba.config.dt_rank)
+        _di, _ds, dt_rank, _dc = _mamba_dims(mamba)
         pfx = f"blk{l_idx}."
         al = (lambda n: n) if l_idx == 0 else (lambda n: None)
 
@@ -819,7 +845,20 @@ def export_int_model(im: IntHydraModel, path: Path) -> bytes:
       - IHM3: flexible ffn_mult in {0, 1, 2, 4} (0 = pure Mamba residual, no LN2/FFN)."""
     buf = bytearray()
     ffn_mult = int(getattr(im, "ffn_mult", 4))
-    assert ffn_mult in (0, 1, 2, 4), f"Unsupported ffn_mult={ffn_mult}"
+    _validate_model_dims(
+        d_model=int(im.d_model), d_inner=int(im.d_inner), d_state=int(im.d_state),
+        dt_rank=int(im.dt_rank), d_conv=int(im.d_conv), K=int(im.K),
+        vocab_size=int(im.vocab_size), num_layers=len(im.blocks), ffn_mult=ffn_mult,
+    )
+    for l_idx, blk in enumerate(im.blocks):
+        if ffn_mult == 0:
+            if blk.ff1 is not None or blk.ff2 is not None or blk.ln2_g is not None or blk.ln2_b is not None:
+                raise ValueError(f"Block {l_idx} has FFN/LN2 fields populated despite ffn_mult=0")
+        else:
+            if blk.ff1 is None or blk.ff2 is None or blk.ln2_g is None or blk.ln2_b is None:
+                raise ValueError(f"Block {l_idx} missing FFN/LN2 fields for ffn_mult={ffn_mult}")
+            if blk.ff1.w_q.shape != (ffn_mult * im.d_model, im.d_model) or blk.ff2.w_q.shape != (im.d_model, ffn_mult * im.d_model):
+                raise ValueError(f"Block {l_idx} FFN shapes {blk.ff1.w_q.shape}/{blk.ff2.w_q.shape} do not match ffn_mult={ffn_mult}")
     use_v3 = (ffn_mult != 4)
     use_v2 = (not use_v3) and ((len(im.blocks) > 1) or bool(im.shared_low16_gate))
     has_v2_flags = use_v3 or use_v2
