@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__AVX2__) && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
+
 #ifdef __CUDACC__
 #define HD __host__ __device__
 #else
@@ -51,12 +55,18 @@ static constexpr size_t LUTS_BYTES =
 
 HD static inline int64_t floor_rshift_i64(int64_t x, int shift) {
     if (shift <= 0) return x;
+#if defined(__GNUC__) || defined(__clang__) || defined(__CUDACC__)
+    static_assert((static_cast<int64_t>(-1) >> 1) == -1 && (static_cast<int64_t>(-3) >> 1) == -2,
+                  "Expected two's-complement arithmetic right shift");
+    return x >> shift;
+#else
     if (x >= 0) {
         return static_cast<int64_t>(static_cast<uint64_t>(x) >> shift);
     }
     uint64_t mag = static_cast<uint64_t>(-(x + 1)) + 1ULL;
     uint64_t q = (mag + ((1ULL << shift) - 1ULL)) >> shift;
     return -static_cast<int64_t>(q);
+#endif
 }
 
 HD static inline int64_t q_shift_round(int64_t x, int shift) {
@@ -186,6 +196,83 @@ HD static inline void int_cdf_from_logits(const int16_t* logits_q8, int Ksym, co
     cdf[Ksym] = RANS_M;
 }
 
+// Fast exact single-symbol CDF query for ENCODE (2 divisions instead of 256; bit-identical to int_cdf_from_logits)
+HD static inline void int_cdf_sym_from_logits(
+    const int16_t* logits_q8,
+    int Ksym,
+    const uint32_t* sm_lut,
+    uint32_t sym,
+    uint32_t& start_out,
+    uint32_t& freq_out
+) {
+    int64_t max_z = logits_q8[0];
+    for (int i = 1; i < Ksym; ++i) {
+        if (logits_q8[i] > max_z) max_z = logits_q8[i];
+    }
+    uint64_t P_sym = 0;
+    uint64_t w_sym = 0;
+    uint64_t S = 0;
+    const int isym = static_cast<int>(sym);
+    for (int i = 0; i < Ksym; ++i) {
+        int64_t d = max_z - static_cast<int64_t>(logits_q8[i]);
+        if (d < 0) d = 0;
+        if (d >= SM_EXP_LEN) d = SM_EXP_LEN - 1;
+        uint64_t wi = static_cast<uint64_t>(sm_lut[d]);
+        if (i < isym) P_sym += wi;
+        else if (i == isym) w_sym = wi;
+        S += wi;
+    }
+    const uint64_t free_w = static_cast<uint64_t>(RANS_M - static_cast<uint32_t>(Ksym));
+    const uint32_t start = sym + static_cast<uint32_t>((free_w * P_sym) / S);
+    const uint32_t end = (isym + 1 == Ksym)
+        ? RANS_M
+        : ((sym + 1U) + static_cast<uint32_t>((free_w * (P_sym + w_sym)) / S));
+    start_out = start;
+    freq_out = end - start;
+}
+
+// Fast exact lazy-CDF symbol decode (10 divisions instead of 256; bit-identical to int_cdf_from_logits + bsearch)
+HD static inline void int_cdf_decode_from_logits(
+    const int16_t* logits_q8,
+    int Ksym,
+    const uint32_t* sm_lut,
+    uint32_t slot,
+    uint32_t& sym_out,
+    uint32_t& start_out,
+    uint32_t& freq_out
+) {
+    int64_t max_z = logits_q8[0];
+    for (int i = 1; i < Ksym; ++i) {
+        if (logits_q8[i] > max_z) max_z = logits_q8[i];
+    }
+    uint64_t pref[257];
+    uint64_t S = 0;
+    pref[0] = 0;
+    for (int i = 0; i < Ksym; ++i) {
+        int64_t d = max_z - static_cast<int64_t>(logits_q8[i]);
+        if (d < 0) d = 0;
+        if (d >= SM_EXP_LEN) d = SM_EXP_LEN - 1;
+        S += static_cast<uint64_t>(sm_lut[d]);
+        pref[i + 1] = S;
+    }
+    const uint64_t free_w = static_cast<uint64_t>(RANS_M - static_cast<uint32_t>(Ksym));
+    int lo = 0, hi = Ksym;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        uint32_t c_mid = static_cast<uint32_t>(mid) + static_cast<uint32_t>((free_w * pref[mid]) / S);
+        if (c_mid <= slot) lo = mid;
+        else hi = mid;
+    }
+    uint32_t s = static_cast<uint32_t>(lo);
+    uint32_t start = s + static_cast<uint32_t>((free_w * pref[lo]) / S);
+    uint32_t end = (lo + 1 == Ksym)
+        ? RANS_M
+        : ((s + 1U) + static_cast<uint32_t>((free_w * pref[lo + 1]) / S));
+    sym_out = s;
+    start_out = start;
+    freq_out = end - start;
+}
+
 // ── Alignment-safe explicit little-endian helpers (Host) ──
 
 static inline uint16_t read_le16(const uint8_t* p) {
@@ -276,7 +363,45 @@ struct BlockStats {
     }
 };
 
-// ── Host Model Struct & IHM1 Loader ──
+// ── Exact AVX2 / AVX-VNNI Dot-Product Helpers (100% Bit-Exact with Scalar int64) ──
+#if defined(__AVX2__) && !defined(__CUDACC__)
+static inline int32_t avx2_hsum_epi32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+static inline int64_t avx2_hsum_epi32_to_i64(__m256i v) {
+    alignas(32) int32_t lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v);
+    return static_cast<int64_t>(lanes[0]) + static_cast<int64_t>(lanes[1])
+         + static_cast<int64_t>(lanes[2]) + static_cast<int64_t>(lanes[3])
+         + static_cast<int64_t>(lanes[4]) + static_cast<int64_t>(lanes[5])
+         + static_cast<int64_t>(lanes[6]) + static_cast<int64_t>(lanes[7]);
+}
+
+// Exact signed int8 x signed int8 -> int32 accumulation.
+// Precondition: vx bytes in [-127, 127] (from clamp_i8_sym), vw bytes in [-128, 127].
+// Proof: abs_epi8(vw) produces uint8 in [0..128] (including |-128| = 0x80 = 128),
+// sign_epi8(vx, vw) produces int8 in [-127..127] (zero overflow since -(-127)=+127).
+// Each pair sum in maddubs is in [-32512, +32512], strictly inside int16 [-32768, 32767] -> never saturates!
+static inline void avx2_accum_i8_i8(__m256i vx, __m256i vw, __m256i& acc, __m256i ones16) {
+    __m256i aw = _mm256_abs_epi8(vw);
+    __m256i sx = _mm256_sign_epi8(vx, vw);
+#if defined(__AVXVNNI__)
+    (void)ones16;
+    acc = _mm256_dpbusd_epi32(acc, aw, sx);
+#else
+    __m256i prod16 = _mm256_maddubs_epi16(aw, sx);
+    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, ones16));
+#endif
+}
+#endif
+
+// ── Host Model Struct & IHM Loader ──
 
 struct QLinearHost {
     uint32_t out_dim = 0;
@@ -287,13 +412,124 @@ struct QLinearHost {
     std::vector<int32_t> mul;
     std::vector<int32_t> b_q;
 
+    inline void quantize_row_i8(const int16_t* x, int8_t* xq) const {
+        const int rs = static_cast<int>(act_rshift);
+        for (uint32_t j = 0; j < in_dim; ++j) {
+            xq[j] = clamp_i8_sym(q_shift_round(static_cast<int64_t>(x[j]), rs));
+        }
+    }
+
     inline void forward_row(const int16_t* x, int16_t* out) const {
+        if (in_dim > 1024) throw std::runtime_error("QLinear in_dim exceeds 1024");
+#if defined(__AVX2__) && !defined(__CUDACC__)
+        if (act_is_i8) {
+            alignas(32) int8_t xq_stack[1024];
+            quantize_row_i8(x, xq_stack);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            uint32_t o = 0;
+            for (; o + 4 <= out_dim; o += 4) {
+                const int8_t* w0 = w_q.data() + static_cast<size_t>(o + 0) * in_dim;
+                const int8_t* w1 = w_q.data() + static_cast<size_t>(o + 1) * in_dim;
+                const int8_t* w2 = w_q.data() + static_cast<size_t>(o + 2) * in_dim;
+                const int8_t* w3 = w_q.data() + static_cast<size_t>(o + 3) * in_dim;
+                __m256i acc0 = _mm256_setzero_si256();
+                __m256i acc1 = _mm256_setzero_si256();
+                __m256i acc2 = _mm256_setzero_si256();
+                __m256i acc3 = _mm256_setzero_si256();
+                uint32_t j = 0;
+                for (; j + 32 <= in_dim; j += 32) {
+                    __m256i vx = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_stack + j));
+                    avx2_accum_i8_i8(vx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + j)), acc0, ones16);
+                    avx2_accum_i8_i8(vx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + j)), acc1, ones16);
+                    avx2_accum_i8_i8(vx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + j)), acc2, ones16);
+                    avx2_accum_i8_i8(vx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w3 + j)), acc3, ones16);
+                }
+                int64_t a0 = avx2_hsum_epi32(acc0);
+                int64_t a1 = avx2_hsum_epi32(acc1);
+                int64_t a2 = avx2_hsum_epi32(acc2);
+                int64_t a3 = avx2_hsum_epi32(acc3);
+                for (; j < in_dim; ++j) {
+                    int64_t xv = static_cast<int64_t>(xq_stack[j]);
+                    a0 += xv * static_cast<int64_t>(w0[j]);
+                    a1 += xv * static_cast<int64_t>(w1[j]);
+                    a2 += xv * static_cast<int64_t>(w2[j]);
+                    a3 += xv * static_cast<int64_t>(w3[j]);
+                }
+                out[o + 0] = clamp_i16(q_shift_round(a0 * static_cast<int64_t>(mul[o + 0]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 0]));
+                out[o + 1] = clamp_i16(q_shift_round(a1 * static_cast<int64_t>(mul[o + 1]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 1]));
+                out[o + 2] = clamp_i16(q_shift_round(a2 * static_cast<int64_t>(mul[o + 2]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 2]));
+                out[o + 3] = clamp_i16(q_shift_round(a3 * static_cast<int64_t>(mul[o + 3]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 3]));
+            }
+            for (; o < out_dim; ++o) {
+                const int8_t* wrow = w_q.data() + static_cast<size_t>(o) * in_dim;
+                __m256i accv = _mm256_setzero_si256();
+                uint32_t j = 0;
+                for (; j + 32 <= in_dim; j += 32) {
+                    __m256i vx = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_stack + j));
+                    avx2_accum_i8_i8(vx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wrow + j)), accv, ones16);
+                }
+                int64_t acc = avx2_hsum_epi32(accv);
+                for (; j < in_dim; ++j) {
+                    acc += static_cast<int64_t>(xq_stack[j]) * static_cast<int64_t>(wrow[j]);
+                }
+                out[o] = clamp_i16(q_shift_round(acc * static_cast<int64_t>(mul[o]), REQ_SHIFT) + static_cast<int64_t>(b_q[o]));
+            }
+        } else {
+            // Exact int16 x int8: per-lane max over in_dim <= 1024 is 64 * 2^23 = 2^29 < INT32_MAX;
+            // horizontal sum widens all 8 lanes to int64 -> zero overflow!
+            uint32_t o = 0;
+            for (; o + 4 <= out_dim; o += 4) {
+                const int8_t* w0 = w_q.data() + static_cast<size_t>(o + 0) * in_dim;
+                const int8_t* w1 = w_q.data() + static_cast<size_t>(o + 1) * in_dim;
+                const int8_t* w2 = w_q.data() + static_cast<size_t>(o + 2) * in_dim;
+                const int8_t* w3 = w_q.data() + static_cast<size_t>(o + 3) * in_dim;
+                __m256i acc0 = _mm256_setzero_si256();
+                __m256i acc1 = _mm256_setzero_si256();
+                __m256i acc2 = _mm256_setzero_si256();
+                __m256i acc3 = _mm256_setzero_si256();
+                uint32_t j = 0;
+                for (; j + 16 <= in_dim; j += 16) {
+                    __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j));
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(vx, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + j)))));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(vx, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + j)))));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(vx, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + j)))));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(vx, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w3 + j)))));
+                }
+                int64_t a0 = avx2_hsum_epi32_to_i64(acc0);
+                int64_t a1 = avx2_hsum_epi32_to_i64(acc1);
+                int64_t a2 = avx2_hsum_epi32_to_i64(acc2);
+                int64_t a3 = avx2_hsum_epi32_to_i64(acc3);
+                for (; j < in_dim; ++j) {
+                    int64_t xv = static_cast<int64_t>(x[j]);
+                    a0 += xv * static_cast<int64_t>(w0[j]);
+                    a1 += xv * static_cast<int64_t>(w1[j]);
+                    a2 += xv * static_cast<int64_t>(w2[j]);
+                    a3 += xv * static_cast<int64_t>(w3[j]);
+                }
+                out[o + 0] = clamp_i16(q_shift_round(a0 * static_cast<int64_t>(mul[o + 0]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 0]));
+                out[o + 1] = clamp_i16(q_shift_round(a1 * static_cast<int64_t>(mul[o + 1]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 1]));
+                out[o + 2] = clamp_i16(q_shift_round(a2 * static_cast<int64_t>(mul[o + 2]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 2]));
+                out[o + 3] = clamp_i16(q_shift_round(a3 * static_cast<int64_t>(mul[o + 3]), REQ_SHIFT) + static_cast<int64_t>(b_q[o + 3]));
+            }
+            for (; o < out_dim; ++o) {
+                const int8_t* wrow = w_q.data() + static_cast<size_t>(o) * in_dim;
+                __m256i accv = _mm256_setzero_si256();
+                uint32_t j = 0;
+                for (; j + 16 <= in_dim; j += 16) {
+                    __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j));
+                    accv = _mm256_add_epi32(accv, _mm256_madd_epi16(vx, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow + j)))));
+                }
+                int64_t acc = avx2_hsum_epi32_to_i64(accv);
+                for (; j < in_dim; ++j) {
+                    acc += static_cast<int64_t>(x[j]) * static_cast<int64_t>(wrow[j]);
+                }
+                out[o] = clamp_i16(q_shift_round(acc * static_cast<int64_t>(mul[o]), REQ_SHIFT) + static_cast<int64_t>(b_q[o]));
+            }
+        }
+#else
         if (act_is_i8) {
             int8_t xq_stack[1024];
-            if (in_dim > 1024) throw std::runtime_error("QLinear in_dim exceeds 1024");
-            for (uint32_t j = 0; j < in_dim; ++j) {
-                xq_stack[j] = clamp_i8_sym(q_shift_round(static_cast<int64_t>(x[j]), static_cast<int>(act_rshift)));
-            }
+            quantize_row_i8(x, xq_stack);
             for (uint32_t o = 0; o < out_dim; ++o) {
                 const int8_t* wrow = w_q.data() + static_cast<size_t>(o) * in_dim;
                 int64_t acc = 0;
@@ -314,12 +550,190 @@ struct QLinearHost {
                 out[o] = clamp_i16(scaled);
             }
         }
+#endif
     }
 
     inline void forward_batch(const int16_t* X, int16_t* Out, int M) const {
+        if (in_dim > 1024) throw std::runtime_error("QLinear in_dim exceeds 1024");
+#if defined(__AVX2__) && !defined(__CUDACC__)
+        // 4-input-row x 2-output-channel tiled GEMM: 4x weight reuse, 8 YMM accumulators (zero spills!)
+        int r = 0;
+        if (act_is_i8) {
+            alignas(32) int8_t xq[4][1024];
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            for (; r + 4 <= M; r += 4) {
+                for (int k = 0; k < 4; ++k) {
+                    quantize_row_i8(X + static_cast<size_t>(r + k) * in_dim, xq[k]);
+                }
+                int16_t* out0 = Out + static_cast<size_t>(r + 0) * out_dim;
+                int16_t* out1 = Out + static_cast<size_t>(r + 1) * out_dim;
+                int16_t* out2 = Out + static_cast<size_t>(r + 2) * out_dim;
+                int16_t* out3 = Out + static_cast<size_t>(r + 3) * out_dim;
+                uint32_t o = 0;
+                for (; o + 2 <= out_dim; o += 2) {
+                    const int8_t* w0 = w_q.data() + static_cast<size_t>(o + 0) * in_dim;
+                    const int8_t* w1 = w_q.data() + static_cast<size_t>(o + 1) * in_dim;
+                    __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256();
+                    __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256();
+                    __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256();
+                    __m256i c30 = _mm256_setzero_si256(), c31 = _mm256_setzero_si256();
+                    uint32_t j = 0;
+                    for (; j + 32 <= in_dim; j += 32) {
+                        __m256i vw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + j));
+                        __m256i vw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + j));
+                        __m256i vx0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq[0] + j));
+                        avx2_accum_i8_i8(vx0, vw0, c00, ones16); avx2_accum_i8_i8(vx0, vw1, c01, ones16);
+                        __m256i vx1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq[1] + j));
+                        avx2_accum_i8_i8(vx1, vw0, c10, ones16); avx2_accum_i8_i8(vx1, vw1, c11, ones16);
+                        __m256i vx2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq[2] + j));
+                        avx2_accum_i8_i8(vx2, vw0, c20, ones16); avx2_accum_i8_i8(vx2, vw1, c21, ones16);
+                        __m256i vx3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq[3] + j));
+                        avx2_accum_i8_i8(vx3, vw0, c30, ones16); avx2_accum_i8_i8(vx3, vw1, c31, ones16);
+                    }
+                    int64_t a00 = avx2_hsum_epi32(c00), a01 = avx2_hsum_epi32(c01);
+                    int64_t a10 = avx2_hsum_epi32(c10), a11 = avx2_hsum_epi32(c11);
+                    int64_t a20 = avx2_hsum_epi32(c20), a21 = avx2_hsum_epi32(c21);
+                    int64_t a30 = avx2_hsum_epi32(c30), a31 = avx2_hsum_epi32(c31);
+                    for (; j < in_dim; ++j) {
+                        int64_t v0 = w0[j], v1 = w1[j];
+                        a00 += static_cast<int64_t>(xq[0][j]) * v0; a01 += static_cast<int64_t>(xq[0][j]) * v1;
+                        a10 += static_cast<int64_t>(xq[1][j]) * v0; a11 += static_cast<int64_t>(xq[1][j]) * v1;
+                        a20 += static_cast<int64_t>(xq[2][j]) * v0; a21 += static_cast<int64_t>(xq[2][j]) * v1;
+                        a30 += static_cast<int64_t>(xq[3][j]) * v0; a31 += static_cast<int64_t>(xq[3][j]) * v1;
+                    }
+                    int64_t m0 = mul[o + 0], b0 = b_q[o + 0];
+                    int64_t m1 = mul[o + 1], b1 = b_q[o + 1];
+                    out0[o + 0] = clamp_i16(q_shift_round(a00 * m0, REQ_SHIFT) + b0);
+                    out0[o + 1] = clamp_i16(q_shift_round(a01 * m1, REQ_SHIFT) + b1);
+                    out1[o + 0] = clamp_i16(q_shift_round(a10 * m0, REQ_SHIFT) + b0);
+                    out1[o + 1] = clamp_i16(q_shift_round(a11 * m1, REQ_SHIFT) + b1);
+                    out2[o + 0] = clamp_i16(q_shift_round(a20 * m0, REQ_SHIFT) + b0);
+                    out2[o + 1] = clamp_i16(q_shift_round(a21 * m1, REQ_SHIFT) + b1);
+                    out3[o + 0] = clamp_i16(q_shift_round(a30 * m0, REQ_SHIFT) + b0);
+                    out3[o + 1] = clamp_i16(q_shift_round(a31 * m1, REQ_SHIFT) + b1);
+                }
+                for (; o < out_dim; ++o) {
+                    const int8_t* w0 = w_q.data() + static_cast<size_t>(o) * in_dim;
+                    __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
+                    __m256i c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
+                    uint32_t j = 0;
+                    for (; j + 32 <= in_dim; j += 32) {
+                        __m256i vw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + j));
+                        avx2_accum_i8_i8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq[0] + j)), vw0, c0, ones16);
+                        avx2_accum_i8_i8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq[1] + j)), vw0, c1, ones16);
+                        avx2_accum_i8_i8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq[2] + j)), vw0, c2, ones16);
+                        avx2_accum_i8_i8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq[3] + j)), vw0, c3, ones16);
+                    }
+                    int64_t a0 = avx2_hsum_epi32(c0), a1 = avx2_hsum_epi32(c1);
+                    int64_t a2 = avx2_hsum_epi32(c2), a3 = avx2_hsum_epi32(c3);
+                    for (; j < in_dim; ++j) {
+                        int64_t v0 = w0[j];
+                        a0 += static_cast<int64_t>(xq[0][j]) * v0;
+                        a1 += static_cast<int64_t>(xq[1][j]) * v0;
+                        a2 += static_cast<int64_t>(xq[2][j]) * v0;
+                        a3 += static_cast<int64_t>(xq[3][j]) * v0;
+                    }
+                    int64_t m0 = mul[o], b0 = b_q[o];
+                    out0[o] = clamp_i16(q_shift_round(a0 * m0, REQ_SHIFT) + b0);
+                    out1[o] = clamp_i16(q_shift_round(a1 * m0, REQ_SHIFT) + b0);
+                    out2[o] = clamp_i16(q_shift_round(a2 * m0, REQ_SHIFT) + b0);
+                    out3[o] = clamp_i16(q_shift_round(a3 * m0, REQ_SHIFT) + b0);
+                }
+            }
+        } else {
+            for (; r + 4 <= M; r += 4) {
+                const int16_t* x0 = X + static_cast<size_t>(r + 0) * in_dim;
+                const int16_t* x1 = X + static_cast<size_t>(r + 1) * in_dim;
+                const int16_t* x2 = X + static_cast<size_t>(r + 2) * in_dim;
+                const int16_t* x3 = X + static_cast<size_t>(r + 3) * in_dim;
+                int16_t* out0 = Out + static_cast<size_t>(r + 0) * out_dim;
+                int16_t* out1 = Out + static_cast<size_t>(r + 1) * out_dim;
+                int16_t* out2 = Out + static_cast<size_t>(r + 2) * out_dim;
+                int16_t* out3 = Out + static_cast<size_t>(r + 3) * out_dim;
+                uint32_t o = 0;
+                for (; o + 2 <= out_dim; o += 2) {
+                    const int8_t* w0 = w_q.data() + static_cast<size_t>(o + 0) * in_dim;
+                    const int8_t* w1 = w_q.data() + static_cast<size_t>(o + 1) * in_dim;
+                    __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256();
+                    __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256();
+                    __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256();
+                    __m256i c30 = _mm256_setzero_si256(), c31 = _mm256_setzero_si256();
+                    uint32_t j = 0;
+                    for (; j + 16 <= in_dim; j += 16) {
+                        __m256i vw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + j)));
+                        __m256i vw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + j)));
+                        __m256i vx0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0 + j));
+                        c00 = _mm256_add_epi32(c00, _mm256_madd_epi16(vx0, vw0));
+                        c01 = _mm256_add_epi32(c01, _mm256_madd_epi16(vx0, vw1));
+                        __m256i vx1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1 + j));
+                        c10 = _mm256_add_epi32(c10, _mm256_madd_epi16(vx1, vw0));
+                        c11 = _mm256_add_epi32(c11, _mm256_madd_epi16(vx1, vw1));
+                        __m256i vx2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x2 + j));
+                        c20 = _mm256_add_epi32(c20, _mm256_madd_epi16(vx2, vw0));
+                        c21 = _mm256_add_epi32(c21, _mm256_madd_epi16(vx2, vw1));
+                        __m256i vx3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x3 + j));
+                        c30 = _mm256_add_epi32(c30, _mm256_madd_epi16(vx3, vw0));
+                        c31 = _mm256_add_epi32(c31, _mm256_madd_epi16(vx3, vw1));
+                    }
+                    int64_t a00 = avx2_hsum_epi32_to_i64(c00), a01 = avx2_hsum_epi32_to_i64(c01);
+                    int64_t a10 = avx2_hsum_epi32_to_i64(c10), a11 = avx2_hsum_epi32_to_i64(c11);
+                    int64_t a20 = avx2_hsum_epi32_to_i64(c20), a21 = avx2_hsum_epi32_to_i64(c21);
+                    int64_t a30 = avx2_hsum_epi32_to_i64(c30), a31 = avx2_hsum_epi32_to_i64(c31);
+                    for (; j < in_dim; ++j) {
+                        int64_t v0 = w0[j], v1 = w1[j];
+                        a00 += static_cast<int64_t>(x0[j]) * v0; a01 += static_cast<int64_t>(x0[j]) * v1;
+                        a10 += static_cast<int64_t>(x1[j]) * v0; a11 += static_cast<int64_t>(x1[j]) * v1;
+                        a20 += static_cast<int64_t>(x2[j]) * v0; a21 += static_cast<int64_t>(x2[j]) * v1;
+                        a30 += static_cast<int64_t>(x3[j]) * v0; a31 += static_cast<int64_t>(x3[j]) * v1;
+                    }
+                    int64_t m0 = mul[o + 0], b0 = b_q[o + 0];
+                    int64_t m1 = mul[o + 1], b1 = b_q[o + 1];
+                    out0[o + 0] = clamp_i16(q_shift_round(a00 * m0, REQ_SHIFT) + b0);
+                    out0[o + 1] = clamp_i16(q_shift_round(a01 * m1, REQ_SHIFT) + b1);
+                    out1[o + 0] = clamp_i16(q_shift_round(a10 * m0, REQ_SHIFT) + b0);
+                    out1[o + 1] = clamp_i16(q_shift_round(a11 * m1, REQ_SHIFT) + b1);
+                    out2[o + 0] = clamp_i16(q_shift_round(a20 * m0, REQ_SHIFT) + b0);
+                    out2[o + 1] = clamp_i16(q_shift_round(a21 * m1, REQ_SHIFT) + b1);
+                    out3[o + 0] = clamp_i16(q_shift_round(a30 * m0, REQ_SHIFT) + b0);
+                    out3[o + 1] = clamp_i16(q_shift_round(a31 * m1, REQ_SHIFT) + b1);
+                }
+                for (; o < out_dim; ++o) {
+                    const int8_t* w0 = w_q.data() + static_cast<size_t>(o) * in_dim;
+                    __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
+                    __m256i c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
+                    uint32_t j = 0;
+                    for (; j + 16 <= in_dim; j += 16) {
+                        __m256i vw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + j)));
+                        c0 = _mm256_add_epi32(c0, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0 + j)), vw0));
+                        c1 = _mm256_add_epi32(c1, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1 + j)), vw0));
+                        c2 = _mm256_add_epi32(c2, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x2 + j)), vw0));
+                        c3 = _mm256_add_epi32(c3, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x3 + j)), vw0));
+                    }
+                    int64_t a0 = avx2_hsum_epi32_to_i64(c0), a1 = avx2_hsum_epi32_to_i64(c1);
+                    int64_t a2 = avx2_hsum_epi32_to_i64(c2), a3 = avx2_hsum_epi32_to_i64(c3);
+                    for (; j < in_dim; ++j) {
+                        int64_t v0 = w0[j];
+                        a0 += static_cast<int64_t>(x0[j]) * v0;
+                        a1 += static_cast<int64_t>(x1[j]) * v0;
+                        a2 += static_cast<int64_t>(x2[j]) * v0;
+                        a3 += static_cast<int64_t>(x3[j]) * v0;
+                    }
+                    int64_t m0 = mul[o], b0 = b_q[o];
+                    out0[o] = clamp_i16(q_shift_round(a0 * m0, REQ_SHIFT) + b0);
+                    out1[o] = clamp_i16(q_shift_round(a1 * m0, REQ_SHIFT) + b0);
+                    out2[o] = clamp_i16(q_shift_round(a2 * m0, REQ_SHIFT) + b0);
+                    out3[o] = clamp_i16(q_shift_round(a3 * m0, REQ_SHIFT) + b0);
+                }
+            }
+        }
+        for (; r < M; ++r) {
+            forward_row(X + static_cast<size_t>(r) * in_dim, Out + static_cast<size_t>(r) * out_dim);
+        }
+#else
         for (int r = 0; r < M; ++r) {
             forward_row(X + static_cast<size_t>(r) * in_dim, Out + static_cast<size_t>(r) * out_dim);
         }
+#endif
     }
 };
 

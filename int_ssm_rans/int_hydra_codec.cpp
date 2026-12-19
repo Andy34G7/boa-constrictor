@@ -335,6 +335,23 @@ struct Rans16Decoder {
         return true;
     }
 
+    inline bool decode_from_logits(const int16_t* logits_q8, int Ksym, const uint32_t* sm_lut, uint32_t& sym_out, RansEvent* ev_out = nullptr) {
+        uint32_t slot = static_cast<uint32_t>(state & (RANS_M - 1));
+        uint32_t s = 0, start = 0, freq = 0;
+        int_cdf_decode_from_logits(logits_q8, Ksym, sm_lut, slot, s, start, freq);
+        if (ev_out) {
+            ev_out->start = static_cast<uint16_t>(start);
+            ev_out->freq = static_cast<uint16_t>(freq);
+        }
+        state = static_cast<uint64_t>(freq) * (state >> RANS_P) + static_cast<uint64_t>(slot - start);
+        if (state < RANS_L) {
+            if (ridx >= n_words) return false;
+            state = (state << 32) | static_cast<uint64_t>(words[ridx++]);
+        }
+        sym_out = s;
+        return true;
+    }
+
     bool verify_done() const {
         return (ridx == n_words) && (state == RANS_L);
     }
@@ -371,7 +388,8 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
     std::vector<RansEvent> events;
     events.reserve(static_cast<size_t>(n_words) * K);
     int16_t logits256[256], logits2[2];
-    uint32_t cdf256[257], cdf2[3];
+    uint32_t cdf2[3];
+    uint32_t ev_start = 0, ev_freq = 0;
 
     for (uint32_t t = 0; t < n_words; ++t) {
         const int16_t* H_t = H_all.data() + static_cast<size_t>(t) * m.d_model;
@@ -379,13 +397,13 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
 
         eval_head(m, 0, H_t, nullptr, logits256);
         blk.stats.head_exec[0]++;
-        int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
+        int_cdf_sym_from_logits(logits256, 256, m.sm_exp_lut.data(), w[0], ev_start, ev_freq);
         blk.stats.cdf_builds++;
-        events.push_back({static_cast<uint16_t>(cdf256[w[0]]), static_cast<uint16_t>(cdf256[w[0] + 1] - cdf256[w[0]])});
+        events.push_back({static_cast<uint16_t>(ev_start), static_cast<uint16_t>(ev_freq)});
 
         if (m.has_zero_head && w[0] == 0) {
             eval_zero_head(m, H_t, logits2);
-            int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
+            int_cdf2_from_logits(logits2, m.sm_exp_lut.data(), cdf2);
             blk.stats.cdf_builds++;
             uint32_t is_zero = (w[1] == 0 && w[2] == 0 && w[3] == 0) ? 1U : 0U;
             events.push_back({static_cast<uint16_t>(cdf2[is_zero]), static_cast<uint16_t>(cdf2[is_zero + 1] - cdf2[is_zero])});
@@ -399,9 +417,9 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
 
         eval_head(m, 1, H_t, w, logits256);
         blk.stats.head_exec[1]++;
-        int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
+        int_cdf_sym_from_logits(logits256, 256, m.sm_exp_lut.data(), w[1], ev_start, ev_freq);
         blk.stats.cdf_builds++;
-        events.push_back({static_cast<uint16_t>(cdf256[w[1]]), static_cast<uint16_t>(cdf256[w[1] + 1] - cdf256[w[1]])});
+        events.push_back({static_cast<uint16_t>(ev_start), static_cast<uint16_t>(ev_freq)});
 
         int16_t shared_h1[256];
         if (m.shared_low16_gate && (m.has_low16_head || m.has_ent_gate)) {
@@ -414,7 +432,7 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
             } else {
                 eval_low16_head(m, H_t, w, logits2);
             }
-            int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
+            int_cdf2_from_logits(logits2, m.sm_exp_lut.data(), cdf2);
             blk.stats.cdf_builds++;
             uint32_t is_l16 = (w[2] == 0 && w[3] == 0) ? 1U : 0U;
             events.push_back({static_cast<uint16_t>(cdf2[is_l16]), static_cast<uint16_t>(cdf2[is_l16 + 1] - cdf2[is_l16])});
@@ -446,15 +464,15 @@ static EncodedBlock encode_block(const IntHydraModelHost& m, const uint8_t* raw_
 
         eval_head(m, 2, H_t, w, logits256);
         blk.stats.head_exec[2]++;
-        int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
+        int_cdf_sym_from_logits(logits256, 256, m.sm_exp_lut.data(), w[2], ev_start, ev_freq);
         blk.stats.cdf_builds++;
-        events.push_back({static_cast<uint16_t>(cdf256[w[2]]), static_cast<uint16_t>(cdf256[w[2] + 1] - cdf256[w[2]])});
+        events.push_back({static_cast<uint16_t>(ev_start), static_cast<uint16_t>(ev_freq)});
 
         eval_head(m, 3, H_t, w, logits256);
         blk.stats.head_exec[3]++;
-        int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
+        int_cdf_sym_from_logits(logits256, 256, m.sm_exp_lut.data(), w[3], ev_start, ev_freq);
         blk.stats.cdf_builds++;
-        events.push_back({static_cast<uint16_t>(cdf256[w[3]]), static_cast<uint16_t>(cdf256[w[3] + 1] - cdf256[w[3]])});
+        events.push_back({static_cast<uint16_t>(ev_start), static_cast<uint16_t>(ev_freq)});
     }
 
     blk.stats.rans_events = events.size();
@@ -482,7 +500,7 @@ static bool decode_block(
     st.reset(m);
     std::vector<int16_t> H_t(m.d_model);
     int16_t logits256[256], logits2[2];
-    uint32_t cdf256[257], cdf2[3];
+    uint32_t cdf2[3];
     uint8_t prev_w[4] = {0, 0, 0, 0};
     uint8_t cur_w[4] = {0, 0, 0, 0};
     size_t raw_pos = 0;
@@ -493,10 +511,9 @@ static bool decode_block(
 
         eval_head(m, 0, H_t.data(), nullptr, logits256);
         stats.head_exec[0]++;
-        int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
         stats.cdf_builds++;
         uint32_t sym = 0;
-        if (!dec.decode_sym(cdf256, 256, sym, trace_out ? &ev : nullptr)) return false;
+        if (!dec.decode_from_logits(logits256, 256, m.sm_exp_lut.data(), sym, trace_out ? &ev : nullptr)) return false;
         if (trace_out) trace_out->push_back(ev);
         stats.rans_events++;
         cur_w[0] = static_cast<uint8_t>(sym);
@@ -505,7 +522,7 @@ static bool decode_block(
 
         if (m.has_zero_head && cur_w[0] == 0) {
             eval_zero_head(m, H_t.data(), logits2);
-            int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
+            int_cdf2_from_logits(logits2, m.sm_exp_lut.data(), cdf2);
             stats.cdf_builds++;
             uint32_t zf = 0;
             if (!dec.decode_sym(cdf2, 2, zf, trace_out ? &ev : nullptr)) return false;
@@ -524,9 +541,8 @@ static bool decode_block(
         if (!done_word) {
             eval_head(m, 1, H_t.data(), cur_w, logits256);
             stats.head_exec[1]++;
-            int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
             stats.cdf_builds++;
-            if (!dec.decode_sym(cdf256, 256, sym, trace_out ? &ev : nullptr)) return false;
+            if (!dec.decode_from_logits(logits256, 256, m.sm_exp_lut.data(), sym, trace_out ? &ev : nullptr)) return false;
             if (trace_out) trace_out->push_back(ev);
             stats.rans_events++;
             cur_w[1] = static_cast<uint8_t>(sym);
@@ -541,7 +557,7 @@ static bool decode_block(
                 } else {
                     eval_low16_head(m, H_t.data(), cur_w, logits2);
                 }
-                int_cdf_from_logits(logits2, 2, m.sm_exp_lut.data(), cdf2);
+                int_cdf2_from_logits(logits2, m.sm_exp_lut.data(), cdf2);
                 stats.cdf_builds++;
                 uint32_t l16 = 0;
                 if (!dec.decode_sym(cdf2, 2, l16, trace_out ? &ev : nullptr)) return false;
@@ -579,18 +595,16 @@ static bool decode_block(
         if (!done_word) {
             eval_head(m, 2, H_t.data(), cur_w, logits256);
             stats.head_exec[2]++;
-            int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
             stats.cdf_builds++;
-            if (!dec.decode_sym(cdf256, 256, sym, trace_out ? &ev : nullptr)) return false;
+            if (!dec.decode_from_logits(logits256, 256, m.sm_exp_lut.data(), sym, trace_out ? &ev : nullptr)) return false;
             if (trace_out) trace_out->push_back(ev);
             stats.rans_events++;
             cur_w[2] = static_cast<uint8_t>(sym);
 
             eval_head(m, 3, H_t.data(), cur_w, logits256);
             stats.head_exec[3]++;
-            int_cdf_from_logits(logits256, 256, m.sm_exp_lut.data(), cdf256);
             stats.cdf_builds++;
-            if (!dec.decode_sym(cdf256, 256, sym, trace_out ? &ev : nullptr)) return false;
+            if (!dec.decode_from_logits(logits256, 256, m.sm_exp_lut.data(), sym, trace_out ? &ev : nullptr)) return false;
             if (trace_out) trace_out->push_back(ev);
             stats.rans_events++;
             cur_w[3] = static_cast<uint8_t>(sym);
