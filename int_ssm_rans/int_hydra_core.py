@@ -712,7 +712,8 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
                     max_abs["dt_proj"] = max(max_abs.get("dt_proj", 0.0), v_dt_in)
             return x_proj_hook
 
-        reg(mamba.in_proj, f"{pfx}in_proj", alias=al("in_proj"))
+        # Hook blk.mamba input directly for in_proj (matches ln1 output even if mamba_ssm's fused fast path skips in_proj.forward)
+        reg(mamba, f"{pfx}in_proj", alias=al("in_proj"))
         hooks.append(mamba.x_proj.register_forward_hook(make_x_proj_hook(pfx, l_idx == 0, dt_rank)))
         reg(mamba.out_proj, f"{pfx}out_proj", alias=al("out_proj"))
         if getattr(blk, "ff", None) is not None:
@@ -741,14 +742,25 @@ def calibrate_act_rshifts(model: nn.Module, x_calib: torch.LongTensor) -> dict[s
             reg(model.ent_gate[0], "gate_fc1")
             reg(model.ent_gate[2], "gate_fc2")
 
+    # Temporarily disable mamba_ssm's fused fast path during calibration so x_proj/dt_proj/out_proj hooks always fire
+    saved_fast_path = []
+    for blk in model.blocks:
+        if hasattr(blk.mamba, "use_fast_path"):
+            saved_fast_path.append((blk.mamba, blk.mamba.use_fast_path))
+            blk.mamba.use_fast_path = False
+
     model.eval()
-    with torch.inference_mode():
-        if has_gates:
-            _ = model.forward_with_gates(x_calib)
-        else:
-            _ = model(x_calib)
-    for h in hooks:
-        h.remove()
+    try:
+        with torch.inference_mode():
+            if has_gates:
+                _ = model.forward_with_gates(x_calib)
+            else:
+                _ = model(x_calib)
+    finally:
+        for m_mod, old_fp in saved_fast_path:
+            m_mod.use_fast_path = old_fp
+        for h in hooks:
+            h.remove()
 
     shifts = {}
     for name, mval in max_abs.items():

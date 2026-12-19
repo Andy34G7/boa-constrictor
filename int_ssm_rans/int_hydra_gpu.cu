@@ -356,7 +356,7 @@ __device__ static inline void warp_cdf256_sym(
 // Register-only warp-parallel 256-way lazy CDF decode:
 // 5-step warp Hillis-Steele uint64 scan + 1 parallel division per lane + 3-step unrolled register binary search
 // on the single winning lane (4 sequential divisions vs 256, zero SMEM, zero stack frame!).
-// 100% bit-identical to warp_build_cdf256 + warp_find_symbol256 for all slots in [0..65535].
+// 100% bit-identical to ih::int_cdf_from_logits + binary search for all slots in [0..65535].
 __device__ static inline void warp_decode_cdf256_lazy(
     const int16_t* s_logits,
     const uint32_t* sm_lut,
@@ -2349,7 +2349,8 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaFuncGetAttributes(&wmma_attr, ker_qlinear_batch_i8_wmma));
         const bool use_wmma = (!no_wmma)
                            && ((dev_prop.major * 10 + dev_prop.minor) >= 75)
-                           && (wmma_attr.binaryVersion >= 75);
+                           && (wmma_attr.binaryVersion >= 75)
+                           && (wmma_attr.ptxVersion >= 75);
 
         IntHydraModelHost m = load_ihm1_model(model_path);
         DeviceModelOwner dmod(m);
