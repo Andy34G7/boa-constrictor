@@ -4,13 +4,14 @@ Modal Cloud GPU Runner for int_ssm_rans (Bounded CUDA Port Verification & Profil
 
 What this runs on a cloud GPU (default T4; override with BOA_MODAL_GPU="A10G" / "L4" / "A100"):
   1. Compiles BOTH:
-     - CPU golden reference (g++ -O3 int_hydra_codec.cpp -> int_hydra_cli)
-     - CUDA GPU port       (nvcc -O3 int_hydra_gpu.cu    -> int_hydra_gpu)
-  2. Trains one GatedHydraBOA on clean 80/10/10 record-aligned split of CMS_DATA_float32.bin
-     and exports BOTH `W8A16_mixed` and `W8A8_bulk` IHM2 (.ihm) models for IHB2 (.ihb) CRC32 frames.
+     - CPU golden reference (g++ -O3 -march=native -std=c++17 int_hydra_codec.cpp -> int_hydra_cli)
+     - CUDA GPU port       (nvcc -O3 -std=c++17 -arch=sm_XX int_hydra_gpu.cu    -> int_hydra_gpu)
+  2. Trains one GatedHydraBOA (default D=64, L=2, ffn_mult=2 IHM3) on a clean 80/10/10 split of
+     CMS_DATA_float32.bin and exports BOTH `W8A16_mixed` and `W8A8_bulk` models for IHB2 CRC32 frames.
   3. Cross-hardware bit-exactness checks (explicit RuntimeErrors, never stripped by -O):
+     - Partial-final-block unequal-length + 3B tail check across WMMA, --no-wmma, and --decode-group 1 & 4
      - On BOTH `W8A16_mixed` and `W8A8_bulk` (held-out 10% ~5 MB):
-       * CPU-encoded .ihb == GPU-encoded .ihb BIT-FOR-BIT
+       * CPU-encoded .ihb == GPU (WMMA) .ihb == GPU (--no-wmma) .ihb BIT-FOR-BIT
        * CPU-encode -> GPU-decode == original bytes
        * GPU-encode -> CPU-decode == original bytes
   4. Bounded-VRAM (`--max-batch-blocks 512`) stage-by-stage GPU timing & wall-clock CLI benchmark
@@ -47,9 +48,12 @@ image = (
 @app.function(image=image, gpu=os.getenv("BOA_MODAL_GPU", "T4"), timeout=3600)
 def run_gpu_parity_and_bench(
     epochs: int = 10,
+    d_model: int = 64,
+    num_layers: int = 2,
+    ffn_mult: int = 2,
     block_bytes: int = 3840,
     max_batch_blocks: int = 512,
-    gate_thresh: float = 10.0,
+    gate_thresh: float = 8.0,
 ):
     os.chdir("/app")
     pkg = Path("/app/int_ssm_rans")
@@ -97,12 +101,14 @@ def run_gpu_parity_and_bench(
     va_msb = to_msb_bytes(raw[n_tr * block_bytes : (n_tr + n_va) * block_bytes])
 
     model = train_gated_hydra(
-        tr_msb, va_msb, d_model=64, block_bytes=block_bytes,
-        epochs=epochs, batch_size=16, seed=42, device="cuda",
+        tr_msb, va_msb, d_model=d_model, num_layers=num_layers, ffn_mult=ffn_mult,
+        block_bytes=block_bytes, epochs=epochs, batch_size=32, seed=42, device="cuda",
     )
+    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * block_bytes)].reshape(-1, block_bytes).astype(np.int64)).to("cuda")
+    shifts = calibrate_act_rshifts(model.eval(), x_cal)
     model_cpu = model.to("cpu").eval()
-    x_cal = torch.from_numpy(va_msb[: min(len(va_msb), 8 * block_bytes)].reshape(-1, block_bytes).astype(np.int64))
-    shifts = calibrate_act_rshifts(model_cpu, x_cal)
+    del model, x_cal
+    torch.cuda.empty_cache()
 
     def parse_json_line(text: str, prefix: str = "{") -> dict:
         for line in reversed(text.strip().splitlines()):
@@ -122,7 +128,24 @@ def run_gpu_parity_and_bench(
         ihm_paths[mode] = p
         print(f"[EXPORT] {mode} -> {p} ({p.stat().st_size:,} B)")
 
-    # 3. Held-out 10% slice (~5 MB)
+    # 3. Partial-final-block unequal-length edge check (4*384 + 128 + 3B tail) across WMMA, --no-wmma & decode groups
+    partial_in = work / "partial_edge.bin"
+    partial_bytes = raw[: 4 * 384 + 128 + 3].tobytes()
+    partial_in.write_bytes(partial_bytes)
+    p_cpu, p_wmma, p_dp4a = work / "p_cpu.ihb", work / "p_wmma.ihb", work / "p_dp4a.ihb"
+    subprocess.run([str(cpu_bin), "encode-prefill", str(ihm_paths["W8A8_bulk"]), str(partial_in), str(p_cpu), "--block-bytes", "384", "--threads", "2"], check=True, capture_output=True)
+    subprocess.run([str(gpu_bin), "encode", str(ihm_paths["W8A8_bulk"]), str(partial_in), str(p_wmma), "--block-bytes", "384", "--max-batch-blocks", "3"], check=True, capture_output=True)
+    subprocess.run([str(gpu_bin), "encode", str(ihm_paths["W8A8_bulk"]), str(partial_in), str(p_dp4a), "--block-bytes", "384", "--max-batch-blocks", "3", "--no-wmma"], check=True, capture_output=True)
+    if not (p_cpu.read_bytes() == p_wmma.read_bytes() == p_dp4a.read_bytes()):
+        raise RuntimeError("Partial-block bit-exactness failure across CPU / GPU(WMMA) / GPU(dp4a)!")
+    for dg in ([1, 4] if d_model <= 64 else ([1, 2] if d_model <= 128 else [1])):
+        p_dec = work / f"p_dec_g{dg}.bin"
+        subprocess.run([str(gpu_bin), "decode", str(ihm_paths["W8A8_bulk"]), str(p_wmma), str(p_dec), "--max-batch-blocks", "3", "--decode-group", str(dg)], check=True, capture_output=True)
+        if p_dec.read_bytes() != partial_bytes:
+            raise RuntimeError(f"Partial-block GPU decode mismatch under --decode-group {dg}!")
+    print("[PASS] Partial-final-block unequal-length parity across CPU / WMMA / dp4a / decode groups!")
+
+    # 4. Held-out 10% slice (~5 MB)
     test_start = (n_tr + n_va) * block_bytes
     test_bytes = raw[test_start : n_blk * block_bytes].tobytes()
     test_in = work / "cms_heldout_10pct.bin"
@@ -133,6 +156,7 @@ def run_gpu_parity_and_bench(
     for mode, ihm_path in ihm_paths.items():
         cpu_ihb = work / f"cpu_{mode}.ihb"
         gpu_ihb = work / f"gpu_{mode}.ihb"
+        gpu_now_ihb = work / f"gpu_now_{mode}.ihb"
         gpu_dec_from_cpu = work / f"gpu_dec_from_cpu_{mode}.bin"
         cpu_dec_from_gpu = work / f"cpu_dec_from_gpu_{mode}.bin"
 
@@ -146,8 +170,13 @@ def run_gpu_parity_and_bench(
              "--block-bytes", str(block_bytes), "--max-batch-blocks", str(max_batch_blocks), "--profile"],
             capture_output=True, text=True, check=True,
         )
-        if cpu_ihb.read_bytes() != gpu_ihb.read_bytes():
-            raise RuntimeError(f"BIT-EXACTNESS FAILURE ({mode}): CPU .ihb != GPU .ihb!")
+        subprocess.run(
+            [str(gpu_bin), "encode", str(ihm_path), str(test_in), str(gpu_now_ihb),
+             "--block-bytes", str(block_bytes), "--max-batch-blocks", str(max_batch_blocks), "--no-wmma"],
+            capture_output=True, text=True, check=True,
+        )
+        if not (cpu_ihb.read_bytes() == gpu_ihb.read_bytes() == gpu_now_ihb.read_bytes()):
+            raise RuntimeError(f"BIT-EXACTNESS FAILURE ({mode}): CPU .ihb != GPU(WMMA) != GPU(dp4a)!")
 
         r_gpu_dec = subprocess.run(
             [str(gpu_bin), "decode", str(ihm_path), str(cpu_ihb), str(gpu_dec_from_cpu), "--profile"],
